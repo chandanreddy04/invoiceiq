@@ -14,6 +14,7 @@ disagreeing about a default value.
 """
 
 import os
+from decimal import Decimal
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -116,6 +117,17 @@ APP_BASE_URL = os.getenv("APP_BASE_URL", "")
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "./data/invoices"))
 MAX_UPLOAD_SIZE_MB = int(os.getenv("MAX_UPLOAD_SIZE_MB", "10"))
 MAX_UPLOAD_SIZE_BYTES = MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+# Reconciliation resolver policy (see app/services/reconciliation_resolver.py).
+# How far a bank payment may fall short of an invoice's remaining balance
+# and still be read as a bank fee or early-payment discount rather than a
+# partial payment: the gap must be BOTH at most this many currency units
+# AND at most this percent of what is still owed. These are starting
+# defaults, not accounting facts - set them to what your bank and your
+# customers' terms actually produce. The resolver only ever flags such a
+# gap for a human; it never writes it off.
+RESOLVER_MAX_FEE_AMOUNT = Decimal(os.getenv("RESOLVER_MAX_FEE_AMOUNT", "25.00"))
+RESOLVER_MAX_FEE_PERCENT = Decimal(os.getenv("RESOLVER_MAX_FEE_PERCENT", "3.0"))
 
 LOG_DIR = Path(os.getenv("LOG_DIR", "./logs"))
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
