@@ -23,6 +23,7 @@ import uuid
 from sqlalchemy.orm import Session
 
 from app.models.models import Invoice, AgentLog
+from app.services import resolver_case_service
 from app.agents import fraud_risk_agent, classification_agent, financial_analysis_agent, collections_agent, payment_ap_agent, reconciliation_agent, cash_application_agent
 
 logger = logging.getLogger(__name__)
@@ -160,3 +161,20 @@ def run_cash_application_scan(db: Session, org_id: int) -> dict:
         summarize=lambda r: f"{r['proposed']} allocation(s) proposed",
     )
     return result or {"scanned": 0, "proposed": 0}
+
+
+def run_resolver_scan(db: Session, org_id: int) -> dict:
+    """The seventh kind of task the Orchestrator handles: explaining (and,
+    where the evidence is clear, proposing a resolution for) every bank
+    transaction the two agents above left unmatched. Runs last on the
+    Reconciliation page load - it reads what Reconciliation and Cash
+    Application have already settled. Scripted, no LLM; see
+    reconciliation_resolver's docstring."""
+    task_id = str(uuid.uuid4())[:8]
+    result = _log_step(
+        db, task_id, None, "reconciliation_resolver",
+        lambda: resolver_case_service.run_resolver_scan(db, org_id),
+        input_summary=f"org #{org_id}: explain still-unmatched bank transactions",
+        summarize=lambda r: f"{r['proposals']} proposal(s), {r['needs_review']} need review",
+    )
+    return result or {"scanned": 0, "proposals": 0, "needs_review": 0}

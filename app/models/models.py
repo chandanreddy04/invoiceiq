@@ -13,7 +13,7 @@ UUIDs later is a column-type change, not a redesign.
 import enum
 
 from sqlalchemy import (
-    Column, Integer, String, Numeric, Date, DateTime, ForeignKey, Enum, Boolean
+    Column, Integer, String, Numeric, Date, DateTime, ForeignKey, Enum, Boolean, Text
 )
 from sqlalchemy.orm import relationship
 
@@ -451,6 +451,38 @@ class SuggestedAllocation(Base):
 
     bank_transaction = relationship("BankTransaction", back_populates="allocations")
     invoice = relationship("Invoice")
+
+
+class ResolverCase(Base):
+    """
+    The Reconciliation Resolver's latest answer for one bank transaction:
+    what it thinks the money is, the evidence, and the readings it ruled
+    out. One row per transaction, rewritten on every scan (so it always
+    reflects the CURRENT ledger); decision records what a person did with
+    it. Nothing here moves money - accepting a proposal goes through
+    resolver_case_service.accept_case(), which re-derives the answer and
+    hands it to cash_application_agent.apply_allocation() (its own
+    apply-time check included).
+    """
+    __tablename__ = "resolver_cases"
+
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    bank_transaction_id = Column(Integer, ForeignKey("bank_transactions.id"), nullable=False, unique=True)
+    status = Column(String(20), nullable=False)          # "proposal" | "needs_review"
+    hypothesis = Column(String(30), nullable=False)
+    score = Column(Numeric(4, 2), nullable=False, default=0)
+    reason = Column(Text, nullable=False)
+    allocations_json = Column(Text, nullable=False, default="[]")    # [{invoice_id, invoice_number, amount}]
+    evidence_json = Column(Text, nullable=False, default="[]")       # [str]
+    alternatives_json = Column(Text, nullable=False, default="[]")   # [{hypothesis, summary, score}]
+    source = Column(String(20), nullable=False, default="scripted")  # "scripted" | "model"
+    decision = Column(String(20), nullable=True)                     # "accepted" | None
+    decided_by = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=utcnow_naive)
+    updated_at = Column(DateTime, default=utcnow_naive, onupdate=utcnow_naive)
+
+    bank_transaction = relationship("BankTransaction")
 
 
 class CreditNote(Base):

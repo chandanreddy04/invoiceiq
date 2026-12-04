@@ -146,3 +146,11 @@ def ensure_runtime_directories() -> None:
 # person - a budget is a stop rule, never something the model can extend.
 RESOLVER_AGENT_MAX_STEPS = int(os.getenv("RESOLVER_AGENT_MAX_STEPS", "6"))
 RESOLVER_AGENT_MAX_SECONDS = float(os.getenv("RESOLVER_AGENT_MAX_SECONDS", "90"))
+
+# Resolver integration (step 5). Accepting a resolver proposal moves money,
+# so above this amount only an owner may click Accept (a bookkeeper can
+# still see the proposal). The page-load scan resolves at most this many of
+# the newest unmatched transactions - it is scripted and cheap, but a
+# statement with thousands of unmatched lines should not run on every view.
+RESOLVER_OWNER_APPROVAL_ABOVE = Decimal(os.getenv("RESOLVER_OWNER_APPROVAL_ABOVE", "5000.00"))
+RESOLVER_SCAN_LIMIT = int(os.getenv("RESOLVER_SCAN_LIMIT", "100"))

@@ -1,0 +1,109 @@
+# Reconciliation Resolver
+
+The Reconciliation Agent and Cash Application Agent settle the easy cases: an
+exact amount, or an exact-sum split for one customer. The Resolver handles what
+they leave behind. It tries to *explain* each unmatched bank transaction - which
+invoice(s) it pays, or why it can't be applied - and proposes a resolution only
+when the evidence is clear. A person always clicks the button that moves money.
+
+## What it does for one transaction
+
+It looks for an explanation of the amount, in this order, and scores each from
+evidence:
+
+| Reading | Proposal? |
+|---|---|
+| Exact match, final instalment of a part-paid invoice, bundle of one party's invoices | yes, if clearly ahead |
+| Part payment (instalment) | yes, if clearly ahead and no full-settlement reading exists |
+| Short by a bank fee / discount, overpayment, duplicate of a recorded payment, refund, invoice not yet entered, unrelated | never - the app has no write-off or on-account credit, so these are explained and left to a person |
+
+Evidence it uses: invoice numbers in the memo, the customer/vendor named, how
+close the date is to the due date, **memo words that appear in one invoice's
+line items and in no rival's**, whether other readings fit as well, and hard
+checks (duplicates, refunds, remaining balance, invoices held for review).
+Rules and weights are in the module docstring of
+`app/services/reconciliation_resolver.py`; every threshold is a named constant.
+
+Invariants ("laws of physics") are checked on every reading: allocations are
+positive, never exceed what an invoice still owes, never touch an invoice that is
+rejected or pending review, never repeat an invoice, and sum exactly to the
+transaction. A reading that breaks one cannot be a proposal.
+
+## How it is wired into the app
+
+- **Orchestrator task** `run_resolver_scan`, run last on every Reconciliation page
+  load (scripted, no LLM, newest `RESOLVER_SCAN_LIMIT` unmatched transactions).
+- **Stored answer**: one `resolver_cases` row per transaction, rewritten each scan.
+- **Reconciliation page**: each unmatched transaction shows the Resolver's status,
+  reason, allocations, "Why" evidence and "Other readings considered".
+- **Accept** (`POST /web/reconciliation/{id}/accept-resolution`): re-derives the
+  answer from the *current* ledger and refuses if it no longer matches what was
+  shown; amounts above `RESOLVER_OWNER_APPROVAL_ABOVE` need an owner; then hands the
+  allocation to `cash_application_agent.apply_allocation()` - the one place that
+  moves money for splits - which re-checks every line against the current remaining
+  balance. Every accept and every refusal is written to the audit log.
+- The Resolver itself never writes a Payment (tested).
+
+## What was measured
+
+Hand-built scenarios (22) and random ledgers with colliding amounts and a hidden
+ground truth (400), against the old Reconciliation + Cash Application pipeline:
+
+- 22 scenarios: Resolver 22 correct, 0 wrong-confident; old pipeline 12 correct,
+  3 wrong-confident, 4 unsupported proposals, 3 missed.
+- 400 random ledgers: Resolver 172 right, 209 escalated, 5 wrong-confident
+  (amount coincidences nothing can detect), 14 misled by a memo that cites the wrong
+  invoice and also fits; old pipeline 101 right, 180 wrong.
+- The 22 scenarios were written alongside the rules, so the stress run is the
+  fairer number. Its ledgers are far more collision-heavy than real life.
+- 28 "semantic" cases plain amount/name matching cannot settle: with line-item
+  evidence the Resolver gets 24 right, 0 wrong-confident, and misses only the 4
+  where the memo describes the job in *different words* (synonyms).
+
+Reproduce: `python scripts/evaluate_resolver.py` and
+`python scripts/evaluate_resolver_agent.py --arms scripted items`.
+
+## The model-driven loop (not in the page scan)
+
+`app/agents/reconciliation_resolver_agent.py` lets a model choose the next
+read-only lookup for cases plain code leaves for review, behind a safety gate
+(grounded invoices, invariants, duplicate/refund veto, verbatim quotes, quote tied
+to the chosen invoice's own record) and hard stop rules (steps, time, repeated
+lookup, unusable output, model unreachable - all end in "needs a person").
+It is tested without a model (`tests/test_reconciliation_resolver_agent.py`) and
+measured with real models by `scripts/evaluate_resolver_agent.py`.
+
+It is deliberately **not** called from the page scan or the Accept path. The
+evaluation found that one plain-code signal (line-item word overlap) already does
+what the gate lets the model prove, so the only room left for a model is the
+synonym cases - and taking that room means relaxing the relevance rule, which
+trades missed cases for confident mistakes. Do not enable it for real use until the
+evaluation in `scripts/evaluate_resolver_agent.py` shows it beating the plain-code
+arm with no wrong-confident proposals, on a model you intend to deploy.
+Local CPU models took 50-110 s per case.
+
+## Settings (`.env`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RESOLVER_MAX_FEE_AMOUNT` / `RESOLVER_MAX_FEE_PERCENT` | 25.00 / 3.0 | a shortfall within both limits is read as a fee/discount (explained, never applied) |
+| `RESOLVER_OWNER_APPROVAL_ABOVE` | 5000.00 | above this, only an owner may Accept |
+| `RESOLVER_SCAN_LIMIT` | 100 | newest unmatched transactions resolved per page load |
+| `RESOLVER_AGENT_MAX_STEPS` / `_MAX_SECONDS` | 6 / 90 | budgets for the model loop |
+
+## Known limits
+
+- No write-off or on-account credit exists in the app, so fees, discounts and
+  overpayments are explained but cannot be applied automatically. Suggested manual
+  route for a fee: issue a credit note for the gap, after which the payment matches.
+- Line-item evidence trusts text from uploaded invoices. It is only ever
+  compared as words (never followed), and a proposal still needs a person's click,
+  but an invoice stuffed with a memo's likely words could pull a payment toward it.
+- A memo that cites the wrong invoice that also fits the amount, and an amount
+  coincidence with no memo, cannot be told apart from the truth by any code.
+- Other balance surfaces (dashboard, collections, the public pay page, Stripe
+  checkout/webhook) still use original invoice totals; only reconciliation and cash
+  application read remaining balance (`balance_service`).
+- The JSON API is unauthenticated (documented elsewhere); the resolver panel and
+  accept route are on the authenticated web UI only.
+- FX differences and per-party payment history are not yet used as evidence.

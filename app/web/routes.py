@@ -24,17 +24,18 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Stre
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
+from app.core import config
 from app.core.config import UPLOAD_DIR, MAX_UPLOAD_SIZE_BYTES, MAX_UPLOAD_SIZE_MB, GROQ_API_KEY
 from app.utils.time import utcnow_naive
 from app.database.session import get_db
 from app.models.models import (
     Invoice, Customer, Vendor, InvoiceDirection, PaymentStatus, InvoiceStatus,
     FraudFlag, AgentLog, Communication, ApprovalRequest, User, AuditLog, CreditNote, BankTransaction,
-    SuggestedAllocation,
+    SuggestedAllocation, UserRole,
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
-from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service
+from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services.validation_service import InvoiceValidationError
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
@@ -927,7 +928,7 @@ def web_stream_collections_narration(db: Session = Depends(get_db), current_user
 
 
 @router.get("/reconciliation", response_class=HTMLResponse)
-def web_reconciliation(request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+def web_reconciliation(request: Request, msg: str = "", db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     """Re-runs the (fast, deterministic, no-LLM) matching pass every time
     this page loads - a newly created invoice might now make a
     previously-unmatched transaction an unambiguous match. See
@@ -935,6 +936,7 @@ def web_reconciliation(request: Request, db: Session = Depends(get_db), current_
     page view but the LLM explanation below never is."""
     result = orchestrator.run_reconciliation_scan(db, DEFAULT_ORG_ID)
     cash_app_result = orchestrator.run_cash_application_scan(db, DEFAULT_ORG_ID)
+    resolver_result = orchestrator.run_resolver_scan(db, DEFAULT_ORG_ID)
     unmatched = (
         db.query(BankTransaction)
         .filter(BankTransaction.organization_id == DEFAULT_ORG_ID, BankTransaction.status == "unmatched")
@@ -950,8 +952,23 @@ def web_reconciliation(request: Request, db: Session = Depends(get_db), current_
     )
     return templates.TemplateResponse("reconciliation.html", {
         "request": request, "result": result, "cash_app_result": cash_app_result,
-        "unmatched": unmatched, "matched": matched, "current_user": current_user,
+        "resolver_result": resolver_result, "resolver_cases": resolver_case_service.cases_for(db, [t.id for t in unmatched]),
+        "owner_limit": config.RESOLVER_OWNER_APPROVAL_ABOVE, "is_owner": current_user.role == UserRole.owner,
+        "notice": _RESOLVER_NOTICES.get(msg), "unmatched": unmatched, "matched": matched, "current_user": current_user,
     })
+
+
+# What a person is told after clicking "Accept" on a resolver proposal.
+# Keyed by a fixed code (never echoed from the URL), so the query string
+# cannot be used to put arbitrary text on the page.
+_RESOLVER_NOTICES = {
+    "accepted": ("success", "Applied. The payment(s) were recorded against the invoice(s)."),
+    "changed": ("", "Nothing was applied: the ledger changed since this proposal was made, so it was re-checked and is shown again below."),
+    "stale": ("", "Nothing was applied: an invoice no longer owes that amount (it may have been paid, credited or rejected). The page now shows the current picture."),
+    "needs_owner": ("", "Nothing was applied: this amount is above the owner-approval limit. Ask the account owner to accept it."),
+    "no_proposal": ("", "There is no proposal to accept for that transaction."),
+    "not_open": ("", "That transaction is no longer waiting for review."),
+}
 
 
 @router.post("/reconciliation/upload")
@@ -1023,6 +1040,23 @@ def web_reconciliation_apply_allocation(txn_id: int, db: Session = Depends(get_d
             current_user.email, {"invoice_ids": invoice_ids},
         )
     return RedirectResponse("/web/reconciliation", status_code=303)
+
+
+@router.post("/reconciliation/{txn_id}/accept-resolution")
+def web_reconciliation_accept_resolution(txn_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+    """The human click that turns a resolver PROPOSAL into payments. The
+    answer is re-derived from the current ledger first and refused if it
+    changed; amounts above RESOLVER_OWNER_APPROVAL_ABOVE need an owner.
+    See resolver_case_service.accept_case()."""
+    txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
+    if txn is None:
+        return RedirectResponse("/web/reconciliation", status_code=303)
+    outcome = resolver_case_service.accept_case(db, DEFAULT_ORG_ID, txn, is_owner=current_user.role == UserRole.owner)
+    _audit(
+        db, "bank_transaction", txn_id, "accept_resolution" if outcome.ok else f"accept_resolution_refused_{outcome.code}",
+        current_user.email, {"invoice_ids": list(outcome.invoice_ids)} if outcome.ok else None,
+    )
+    return RedirectResponse(f"/web/reconciliation?msg={outcome.code}", status_code=303)
 
 
 @router.post("/reconciliation/{txn_id}/ignore")

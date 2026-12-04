@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app.agents.reconciliation_agent import REVIEW_BLOCKED_STATUSES
 from app.core import config
 from app.models.models import (
-    BankTransaction, Customer, Invoice, InvoiceDirection, Payment, PaymentStatus, Vendor,
+    BankTransaction, Customer, Invoice, InvoiceDirection, InvoiceItem, Payment, PaymentStatus, Vendor,
 )
 from app.services import balance_service
 
@@ -67,6 +67,13 @@ class ParsedMemo:
             r"(?<![A-Za-z0-9])" + r"[\W_]*".join(re.escape(p) for p in parts) + r"(?![A-Za-z0-9])"
         )
         return re.search(pattern, self.raw, re.IGNORECASE) is not None
+
+
+def content_words(text: str) -> set:
+    """Words (3+ letters or digits, no filler) that say what something IS -
+    used to compare a memo with an invoice's line items. Unlike _name_words
+    this keeps digits ("50kg", "2024")."""
+    return {w for w in _WORD.findall((text or "").lower()) if len(w) >= 3 and w not in _STOP_WORDS}
 
 
 def _name_words(text: str) -> list[str]:
@@ -154,6 +161,17 @@ def find_invoices_mentioned(db: Session, org_id: int, direction: InvoiceDirectio
             left = Decimal("0")
         out.append(MentionedInvoice(id=inv.id, number=inv.invoice_number, remaining=left, party_id=party_id))
     return out
+
+
+def invoice_item_words(db: Session, invoice_ids: list[int]) -> dict[int, set]:
+    """invoice id -> content words of its line-item descriptions (one query).
+    Line items come from uploaded documents: UNTRUSTED, only ever tokenised."""
+    if not invoice_ids:
+        return {}
+    words: dict[int, set] = {i: set() for i in invoice_ids}
+    for item in db.query(InvoiceItem).filter(InvoiceItem.invoice_id.in_(invoice_ids)).all():
+        words[item.invoice_id] |= content_words(item.description)
+    return words
 
 
 @dataclass(frozen=True)

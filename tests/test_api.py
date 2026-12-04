@@ -1502,3 +1502,82 @@ def test_reconciliation_upload_reading_currency_and_ignoring_a_repeat_upload(cli
     db.close()
     assert len(matching) == 1
     assert matching[0].currency == "EUR"
+
+
+# --- Reconciliation resolver panel ------------------------------------------
+
+def _seed_bundle(client):
+    """Org #1: one customer with three open invoices and a 350 receipt that
+    is exactly two of them, with a memo citing both."""
+    from app.models.models import BankTransaction, Organization
+    from scripts.resolver_scenarios import Ledger
+    db = client.session_factory()
+    ledger = Ledger(db, org=db.get(Organization, 1))
+    acme = ledger.customer("Acme Corporation")
+    ledger.invoice("INV-4001", acme, "100.00")
+    ledger.invoice("INV-4002", acme, "250.00")
+    ledger.invoice("INV-4003", acme, "75.00")
+    txn = ledger.bank("350.00", "ACME CORPORATION INV-4001 INV-4002")
+    txn_id = txn.id
+    db.close()
+    return txn_id
+
+
+def test_reconciliation_page_shows_the_resolvers_proposal_and_evidence(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    txn_id = _seed_bundle(client)
+
+    html = client.get("/web/reconciliation").text
+
+    assert "Resolver: proposal" in html
+    assert "INV-4001" in html and "INV-4002" in html
+    assert f"/web/reconciliation/{txn_id}/accept-resolution" in html
+    assert "Why (" in html
+
+
+def test_owner_accepting_a_resolver_proposal_records_payments_and_an_audit_entry(client):
+    from app.models.models import AuditLog, Payment
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    txn_id = _seed_bundle(client)
+    client.get("/web/reconciliation")           # the page load is what scans
+
+    resp = client.post(f"/web/reconciliation/{txn_id}/accept-resolution", follow_redirects=False)
+
+    assert resp.status_code == 303 and resp.headers["location"].endswith("msg=accepted")
+    db = client.session_factory()
+    assert sorted(p.amount for p in db.query(Payment).all()) == [100, 250]
+    assert db.query(AuditLog).filter(AuditLog.action == "accept_resolution", AuditLog.entity_id == txn_id).count() == 1
+    db.close()
+    assert "Applied." in client.get(resp.headers["location"]).text
+
+
+def test_a_bookkeeper_cannot_accept_above_the_owner_limit(client, monkeypatch):
+    from app.core import config
+    from app.models.models import AuditLog, Payment
+    from decimal import Decimal
+    monkeypatch.setattr(config, "RESOLVER_OWNER_APPROVAL_ABOVE", Decimal("100.00"))
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    txn_id = _seed_bundle(client)
+
+    page = client.get("/web/reconciliation").text
+    assert "only the account owner can accept this" in page
+    assert f"/web/reconciliation/{txn_id}/accept-resolution" not in page         # no button to click
+
+    resp = client.post(f"/web/reconciliation/{txn_id}/accept-resolution", follow_redirects=False)   # forged click
+    assert resp.headers["location"].endswith("msg=needs_owner")
+    db = client.session_factory()
+    assert db.query(Payment).count() == 0
+    assert db.query(AuditLog).filter(AuditLog.action == "accept_resolution_refused_needs_owner").count() == 1
+    db.close()
+    assert "above the owner-approval limit" in client.get(resp.headers["location"]).text
+
+
+def test_the_notice_comes_from_a_fixed_code_never_from_the_url(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    html = client.get("/web/reconciliation?msg=<script>alert(1)</script>").text
+    assert "<script>alert(1)</script>" not in html
+
+
+def test_accepting_a_resolution_requires_login(client):
+    resp = client.post("/web/reconciliation/1/accept-resolution", follow_redirects=False)
+    assert resp.status_code in (302, 303, 307) and "login" in resp.headers["location"]

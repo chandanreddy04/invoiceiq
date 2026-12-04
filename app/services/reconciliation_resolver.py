@@ -28,6 +28,8 @@ THE SCORING RULES (all deterministic; thresholds are named constants):
     + memo names the invoices' customer/vendor (0.20)
     + exact match whose date is near the due date (0.10)
     + nothing else explains an amount-exact reading equally well (0.10)
+    + memo words appear in this reading's line items and in no rival's (0.30)
+    - they appear in a rival's line items and not in this reading's (0.25)
     - 0.20 per other invoice that explains it EQUALLY well or better
       (a rival that memo evidence ranks lower does not count against it)
   A proposal needs: a payable explanation with no violations, a score of at
@@ -157,6 +159,7 @@ class _Ctx:
     party_names: dict
     mentioned: list[tools.MentionedInvoice]
     policy: tools.ResolverPolicy
+    item_words: dict = field(default_factory=dict)   # invoice id -> content words of its line items (empty = signal off)
 
 
 # ------------------------------------------------------------------ invariants
@@ -334,7 +337,29 @@ def _not_entered(ctx: _Ctx, payable: list[Candidate]) -> list[Candidate]:
 
 
 # ------------------------------------------------------------------- scoring
-def _level(c: Candidate, ctx: _Ctx) -> int:
+def _item_links(cands: list[Candidate], ctx: _Ctx) -> dict:
+    """candidate -> memo words that appear in its invoices' LINE ITEMS and in
+    no rival reading's. "Wedding cake" in the memo and on one invoice's line
+    item, but not on the other invoice, is evidence plain amount matching
+    cannot see. Empty when the signal is off or nothing separates the
+    candidates (words both readings share prove nothing)."""
+    if not ctx.item_words:
+        return {id(c): set() for c in cands}
+    memo_words = tools.content_words(ctx.memo.raw)
+    pool = [c for c in cands if c.hypothesis in PAYABLE and c.allocations]
+
+    def words(c: Candidate) -> set:
+        return set().union(*(ctx.item_words.get(a.invoice_id, set()) for a in c.allocations))
+
+    links = {}
+    for c in cands:
+        rivals = [o for o in pool if o is not c and o.invoice_ids != c.invoice_ids]
+        rival_words = set().union(*(words(o) for o in rivals), set())
+        links[id(c)] = (memo_words & (words(c) - rival_words)) if c.allocations else set()
+    return links
+
+
+def _level(c: Candidate, ctx: _Ctx, linked: bool = False) -> int:
     """How strongly the memo backs this candidate, to compare rivals: a
     rival the memo ranks lower should not count as an equal."""
     if not c.allocations:
@@ -344,11 +369,12 @@ def _level(c: Candidate, ctx: _Ctx) -> int:
         return 0
     cited = [ctx.memo.mentions_invoice(i.number) for i in invs]
     level = 2 if all(cited) else 1 if any(cited) else 0
-    return level + (1 if all(i.party_id in ctx.party_scores for i in invs) else 0)
+    return level + (1 if all(i.party_id in ctx.party_scores for i in invs) else 0) + (1 if linked else 0)
 
 
 def _score_allocation_candidates(cands: list[Candidate], ctx: _Ctx) -> None:
-    levels = {id(c): _level(c, ctx) for c in cands}
+    links = _item_links(cands, ctx)
+    levels = {id(c): _level(c, ctx, bool(links[id(c)])) for c in cands}
     for c in cands:
         score = _BASE_SCORE[c.hypothesis]
         invs = [ctx.open_by_id[a.invoice_id] for a in c.allocations if a.invoice_id in ctx.open_by_id]
@@ -370,6 +396,19 @@ def _score_allocation_candidates(cands: list[Candidate], ctx: _Ctx) -> None:
             score += 0.20
             names = {i.party_name for i in invs}
             c.evidence.append(f"The memo names {', '.join(sorted(n for n in names if n))}.")
+        if not links[id(c)] and c.hypothesis in PAYABLE and any(
+            links[id(o)] for o in cands if o is not c and o.hypothesis in PAYABLE and o.invoice_ids != c.invoice_ids
+        ):
+            # The memo describes a DIFFERENT reading's invoice (even one that is blocked
+            # and so cannot be applied): applying this one would contradict it.
+            score -= 0.25
+            c.evidence.append("The memo's words match another invoice's line items, which this reading does not use.")
+        if links[id(c)]:
+            score += 0.30
+            c.evidence.append(
+                "The memo's words " + ", ".join(f"'{w}'" for w in sorted(links[id(c)])[:4])
+                + " appear in this invoice's line items and in no other reading's."
+            )
         if c.hypothesis in (Hypothesis.EXACT, Hypothesis.FINAL_INSTALMENT) and invs:
             if abs((ctx.txn.transaction_date - invs[0].due_date).days) <= MATCH_WINDOW_DAYS:
                 score += 0.10
@@ -423,7 +462,7 @@ def _describe(c: Candidate) -> str:
     return c.hypothesis.value
 
 
-def resolve_transaction(db: Session, org_id: int, txn: BankTransaction) -> Resolution:
+def resolve_transaction(db: Session, org_id: int, txn: BankTransaction, use_item_evidence: bool = True) -> Resolution:
     steps: list[Step] = []
     direction = InvoiceDirection.incoming if txn.amount < 0 else InvoiceDirection.outgoing
     amount = abs(txn.amount)
@@ -452,6 +491,9 @@ def resolve_transaction(db: Session, org_id: int, txn: BankTransaction) -> Resol
     fee_invoices = {i for c in payable_and_fee if c.hypothesis == Hypothesis.FEE_OR_DISCOUNT for i in c.invoice_ids}
     candidates = [c for c in payable_and_fee if not (c.hypothesis == Hypothesis.PARTIAL and c.invoice_ids <= fee_invoices)]
     steps.append(Step("generate_hypotheses", f"{len(candidates)} allocation explanation(s)"))
+    if use_item_evidence and candidates:
+        ctx.item_words = tools.invoice_item_words(db, sorted({i for c in candidates for i in c.invoice_ids}))
+        steps.append(Step("invoice_item_words", f"line items read for {len(ctx.item_words)} invoice(s)"))
 
     _score_allocation_candidates(candidates, ctx)
 

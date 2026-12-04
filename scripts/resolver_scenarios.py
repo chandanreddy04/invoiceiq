@@ -52,11 +52,15 @@ def fresh_session() -> Session:
 class Ledger:
     """Just enough to set a scenario up in a few readable lines."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, org: Organization | None = None):
+        """org: reuse an existing organization (the web tests' org #1)
+        instead of creating a fresh one."""
         self.db = db
-        self.org = Organization(name="Scenario Bakery")
-        db.add(self.org)
-        db.commit()
+        self.org = org
+        if self.org is None:
+            self.org = Organization(name="Scenario Bakery")
+            db.add(self.org)
+            db.commit()
 
     def customer(self, name: str) -> Customer:
         c = Customer(organization_id=self.org.id, name=name, email="x@example.com")

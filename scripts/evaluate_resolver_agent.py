@@ -57,7 +57,7 @@ def item_overlap_resolve(db, org_id, txn) -> resolver.Resolution:
     only when exactly one candidate has such words, and only through the same
     gate the model's proposals go through - so any difference between this
     arm and the agent is the model's contribution, not a looser rule."""
-    base = resolver.resolve_transaction(db, org_id, txn)
+    base = resolver.resolve_transaction(db, org_id, txn, use_item_evidence=False)
     if base.status == "proposal":
         return base
     run = agent._Run(db, org_id, txn, base)
@@ -90,11 +90,11 @@ def run_case(scenario, arm: str) -> dict:
         started = time.monotonic()
         stop, turns, reasoning = arm, 0, ""
         if arm == "scripted":
-            res = resolver.resolve_transaction(db, ledger.org.id, txn)
+            res = resolver.resolve_transaction(db, ledger.org.id, txn, use_item_evidence=False)
         elif arm == "items":
             res = item_overlap_resolve(db, ledger.org.id, txn)
         else:
-            out = agent.resolve_with_agent(db, ledger.org.id, txn, require_record_link=(arm == "agent"))
+            out = agent.resolve_with_agent(db, ledger.org.id, txn, require_record_link=(arm == "agent"), baseline_item_evidence=False)
             res, stop, turns, reasoning = out.resolution, out.stop_reason, len(out.trace), out.model_reasoning
         return {
             "case": scenario.name, "style": style_of(scenario.name), "arm": arm, "model": MODEL_NAME if arm.startswith("agent") else "-",

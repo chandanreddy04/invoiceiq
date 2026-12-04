@@ -269,11 +269,7 @@ class GateResult:
     candidate: Candidate | None = None
 
 
-_WORD = re.compile(r"[a-z0-9]+")
-
-
-def _content_words(text: str) -> set:
-    return {w for w in _WORD.findall((text or "").lower()) if len(w) >= 3 and w not in tools._STOP_WORDS}
+_content_words = tools.content_words
 
 
 def gate_proposal(
@@ -353,9 +349,11 @@ def gate_proposal(
 def resolve_with_agent(
     db: Session, org_id: int, txn: BankTransaction, decider: Decider | None = None,
     max_steps: int | None = None, max_seconds: float | None = None, clock: Callable[[], float] = time.monotonic,
-    require_record_link: bool = True,
+    require_record_link: bool = True, baseline_item_evidence: bool = True,
 ) -> AgentResult:
-    base = resolver.resolve_transaction(db, org_id, txn)
+    """baseline_item_evidence=False reproduces the baseline as it was before
+    line-item evidence joined the scripted resolver (step-4 evaluation only)."""
+    base = resolver.resolve_transaction(db, org_id, txn, use_item_evidence=baseline_item_evidence)
     if base.status == "proposal":
         return AgentResult(base, "baseline", "baseline_proposal")      # plain code was sure; the model is never asked
 

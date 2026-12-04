@@ -4,9 +4,11 @@
 <h1>🏦 Reconciliation</h1>
 <p class="confidence">The Reconciliation Agent only auto-matches a transaction when exactly one invoice matches it unambiguously (same amount, same currency, and within {{ 45 }} days of the due date) - it creates the actual Payment record when it does. Anything less certain is left here for you to confirm or ignore; nothing is guessed.</p>
 
+{% if notice %}<div class="flash {{ notice[0] }}">{{ notice[1] }}</div>{% endif %}
 <div class="flash {{ 'success' if result.still_unmatched == 0 else '' }}">
     Last scan: {{ result.scanned }} unmatched transaction(s) checked, {{ result.matched }} auto-matched, {{ result.still_unmatched }} still need review.
     {% if cash_app_result.scanned %}Cash Application Agent then proposed {{ cash_app_result.proposed }} of {{ cash_app_result.scanned }} remaining allocation(s).{% endif %}
+    {% if resolver_result.scanned %}The Resolver then explained {{ resolver_result.scanned }} transaction(s): {{ resolver_result.proposals }} with a proposal, {{ resolver_result.needs_review }} needing your judgement.{% endif %}
 </div>
 
 <h3>Import a bank/ledger statement</h3>
@@ -56,6 +58,36 @@
     </tr>
     <tr>
         <td colspan="6" style="padding-top:0;">
+            {% set rc = resolver_cases.get(txn.id) %}
+            {% if rc %}
+            <div style="border-left:3px solid {{ '#2e7d32' if rc.status == 'proposal' else '#b26a00' }}; padding:0.25rem 0.6rem; margin-bottom:0.4rem;">
+                <strong>🔎 Resolver: {{ 'proposal' if rc.status == 'proposal' else 'needs your judgement' }}</strong>
+                <span class="confidence">({{ rc.hypothesis }}, score {{ rc.score }})</span><br>
+                <span class="confidence">{{ rc.reason }}</span>
+                {% if rc.allocations %}
+                <ul style="margin:0.25rem 0 0 1.1rem; padding:0;">
+                    {% for a in rc.allocations %}<li><a href="/web/invoices/{{ a.invoice_id }}">{{ a.invoice_number }}</a>: {{ a.amount }} {{ txn.currency }}</li>{% endfor %}
+                </ul>
+                {% endif %}
+                {% if rc.evidence %}
+                <details style="margin-top:0.25rem;"><summary class="confidence">Why ({{ rc.evidence|length }} point{{ '' if rc.evidence|length == 1 else 's' }})</summary>
+                    <ul style="margin:0.25rem 0 0 1.1rem; padding:0;">{% for e in rc.evidence %}<li class="confidence">{{ e }}</li>{% endfor %}</ul>
+                </details>
+                {% endif %}
+                {% if rc.alternatives %}
+                <details><summary class="confidence">Other readings considered ({{ rc.alternatives|length }})</summary>
+                    <ul style="margin:0.25rem 0 0 1.1rem; padding:0;">{% for alt in rc.alternatives %}<li class="confidence">{{ alt.summary }} (score {{ alt.score }})</li>{% endfor %}</ul>
+                </details>
+                {% endif %}
+                {% if rc.status == 'proposal' %}
+                    {% if txn.amount|abs > owner_limit and not is_owner %}
+                    <span class="confidence">⚠️ Above {{ owner_limit }}: only the account owner can accept this.</span>
+                    {% else %}
+                    <form method="post" action="/web/reconciliation/{{ txn.id }}/accept-resolution" style="display:inline;"><button type="submit" style="font-size:0.85em;">✅ Accept resolver proposal</button></form>
+                    {% endif %}
+                {% endif %}
+            </div>
+            {% endif %}
             {% if txn.explanation %}
             <span class="confidence">🧠 {{ txn.explanation }}</span>
             {% else %}

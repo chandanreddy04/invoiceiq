@@ -11,10 +11,21 @@ from datetime import date
 import pytest
 
 from app.agents import reconciliation_resolver_agent as agent
-from app.agents.reconciliation_resolver_agent import Action, ProposedLine, resolve_with_agent
+from app.agents.reconciliation_resolver_agent import Action, ProposedLine
+from app.agents.reconciliation_resolver_agent import resolve_with_agent as _resolve_with_agent
 from app.models.models import BankTransaction, Customer, Payment, SuggestedAllocation
 from app.services.llm_client import LLMUnavailableError
 from scripts.resolver_scenarios import Ledger, fresh_session
+
+
+def resolve_with_agent(*args, **kwargs):
+    """These tests exercise the LOOP, so they run it on the weaker baseline
+    (before line-item evidence joined the scripted resolver) - otherwise
+    plain code would settle most of the fixtures and the model would never
+    be asked. test_plain_code_with_line_items_settles_what_the_model_used_to_be_asked
+    covers the real default."""
+    kwargs.setdefault("baseline_item_evidence", False)
+    return _resolve_with_agent(*args, **kwargs)
 
 
 @pytest.fixture
@@ -75,6 +86,14 @@ PAIR = [("INV-5103", "150.00"), ("INV-5104", "150.00")]
 
 # --------------------------------------------------------- when it runs at all
 class TestWhenTheModelIsAsked:
+    def test_plain_code_with_line_items_settles_what_the_model_used_to_be_asked(self, ledger):
+        txn = tie(ledger)                          # the memo's words match one pair's line items
+        decider = Scripted()
+        result = _resolve_with_agent(ledger.db, ledger.org.id, txn, decider)    # production default baseline
+        assert (result.source, result.stop_reason) == ("baseline", "baseline_proposal")
+        assert {a.invoice_number for a in result.resolution.best.allocations} == {"INV-5103", "INV-5104"}
+        assert decider.seen == []
+
     def test_a_clear_scripted_proposal_never_reaches_the_model(self, ledger):
         ledger.invoice("INV-1", ledger.customer("Acme Corporation"), "500.00")
         txn = ledger.bank("500.00", "ACME CORPORATION INV-1")
