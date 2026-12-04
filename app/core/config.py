@@ -154,3 +154,10 @@ RESOLVER_AGENT_MAX_SECONDS = float(os.getenv("RESOLVER_AGENT_MAX_SECONDS", "90")
 # statement with thousands of unmatched lines should not run on every view.
 RESOLVER_OWNER_APPROVAL_ABOVE = Decimal(os.getenv("RESOLVER_OWNER_APPROVAL_ABOVE", "5000.00"))
 RESOLVER_SCAN_LIMIT = int(os.getenv("RESOLVER_SCAN_LIMIT", "100"))
+
+# Uploaded invoice documents are stored in the DATABASE (see
+# app/services/document_service.py), not on the server's disk: a cloud
+# redeploy wipes the disk, and the database is what survives. A document
+# that was uploaded but never attached to an invoice is deleted after this
+# many days.
+DOCUMENT_ORPHAN_DAYS = int(os.getenv("DOCUMENT_ORPHAN_DAYS", "7"))

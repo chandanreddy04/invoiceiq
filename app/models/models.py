@@ -13,9 +13,9 @@ UUIDs later is a column-type change, not a redesign.
 import enum
 
 from sqlalchemy import (
-    Column, Integer, String, Numeric, Date, DateTime, ForeignKey, Enum, Boolean, Text
+    Column, Integer, String, Numeric, Date, DateTime, ForeignKey, Enum, Boolean, Text, LargeBinary
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, deferred
 
 from app.utils.time import utcnow_naive
 
@@ -451,6 +451,28 @@ class SuggestedAllocation(Base):
 
     bank_transaction = relationship("BankTransaction", back_populates="allocations")
     invoice = relationship("Invoice")
+
+
+class StoredDocument(Base):
+    """
+    The original file behind an uploaded invoice (PDF, scan or photo),
+    kept in the database so it survives a redeploy. The invoice points at it
+    through Invoice.source_pdf_filename (the generated name below; the field
+    keeps its old name rather than get a migration just to be renamed). A
+    new table rather than a column on invoices because create_all() builds
+    new tables for free. `content` is deferred: listing or checking
+    documents never drags every file's bytes into memory.
+    """
+    __tablename__ = "stored_documents"
+
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    filename = Column(String(64), nullable=False, unique=True)     # server-generated, see document_service
+    media_type = Column(String(100), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    content = deferred(Column(LargeBinary, nullable=False))
+    created_at = Column(DateTime, default=utcnow_naive)
 
 
 class StripePayment(Base):

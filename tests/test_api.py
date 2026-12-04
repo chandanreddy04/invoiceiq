@@ -522,17 +522,17 @@ def test_source_pdf_is_served_when_linked_and_present(client):
 
     _login(client, OWNER_EMAIL, OWNER_PASSWORD)
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    fake_pdf = UPLOAD_DIR / "test-source.pdf"
+    fake_pdf = UPLOAD_DIR / ("a" * 32 + ".pdf")
     fake_pdf.write_bytes(b"%PDF-1.4 fake content for testing")
     try:
         resp = client.post("/invoices", json={
             "direction": "incoming", "invoice_number": "PDF-LINK-1", "vendor_id": 1,
             "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
             "items": [{"description": "X", "quantity": 1, "unit_price": 5}],
-            "source_pdf_filename": "test-source.pdf",
+            "source_pdf_filename": "a" * 32 + ".pdf",
         })
         invoice_id = resp.json()["id"]
-        assert resp.json()["source_pdf_filename"] == "test-source.pdf"
+        assert resp.json()["source_pdf_filename"] == "a" * 32 + ".pdf"
 
         pdf_resp = client.get(f"/web/invoices/{invoice_id}/source-pdf")
         assert pdf_resp.status_code == 200
@@ -567,13 +567,13 @@ def test_source_pdf_returns_clear_404_when_linked_but_file_missing_from_disk(cli
         "direction": "incoming", "invoice_number": "MISSING-PDF-1", "vendor_id": 1,
         "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
         "items": [{"description": "X", "quantity": 1, "unit_price": 5}],
-        "source_pdf_filename": "never-actually-saved.pdf",
+        "source_pdf_filename": "b" * 32 + ".pdf",
     })
     invoice_id = resp.json()["id"]
 
     pdf_resp = client.get(f"/web/invoices/{invoice_id}/source-pdf")
     assert pdf_resp.status_code == 404
-    assert "no longer on disk" in pdf_resp.json()["detail"]
+    assert "no longer stored" in pdf_resp.json()["detail"]
 
 
 def test_view_nonexistent_invoice_returns_404_not_500(client):
@@ -1388,7 +1388,7 @@ def test_upload_confirm_errors_clearly_with_no_vendor_and_no_extracted_name(clie
     vendor-less invoice, unlike plain manual entry with no PDF at all."""
     _login(client, OWNER_EMAIL, OWNER_PASSWORD)
     resp = client.post("/web/invoices/new", data={
-        "direction": "incoming", "vendor_id": "", "source_pdf_filename": "somefile.pdf",
+        "direction": "incoming", "vendor_id": "", "source_pdf_filename": "c" * 32 + ".pdf",
         "invoice_number": "AUTO-VENDOR-3", "invoice_date": "2026-01-01", "due_date": "2026-01-31",
         "currency": "USD", "tax": "0", "discount": "0",
         "item_description_0": "Widget", "item_quantity_0": "1", "item_unit_price_0": "10",
@@ -1980,3 +1980,102 @@ def test_the_assistant_page_says_when_it_could_not_tell_what_was_meant(client):
     html = client.post("/web/assistant", data={"question": "Tell me something interesting"}).text
     assert "tell what you meant" in html.replace("&#39;", "'") or "t tell what you meant" in html.replace("&#39;", "'")
     assert "- #" not in html
+
+
+# --- Original documents: durable storage and the path-traversal fix ------------------
+
+def _upload_with_stubbed_extraction(client, monkeypatch, content=b"%PDF-1.4 uploaded through the route"):
+    """Runs the real upload route with the text extraction + model stubbed out."""
+    from app.services import extraction_service, llm_extraction_service
+    monkeypatch.setattr(extraction_service, "extract_text_from_pdf", lambda b: "Invoice INV-77 total 10.00 " * 20)
+    monkeypatch.setattr(extraction_service, "has_extractable_text", lambda t: True)
+
+    class Extracted:
+        vendor_name = "Upload Vendor"; vendor_address = None; vendor_tax_id = None; invoice_number = "UP-1"
+        invoice_date = "2026-01-01"; due_date = "2026-01-31"; currency = "USD"; tax = 0; discount = 0; line_items = []
+    monkeypatch.setattr(llm_extraction_service, "extract_invoice_with_llm", lambda text: Extracted())
+    return client.post("/web/invoices/new/upload", files={"file": ("inv.pdf", content, "application/pdf")})
+
+
+def test_an_uploaded_document_is_stored_in_the_database_and_served_back(client, monkeypatch):
+    import re
+    from app.models.models import StoredDocument
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+
+    resp = _upload_with_stubbed_extraction(client, monkeypatch)
+    assert resp.status_code == 200
+    name = re.search(r'name="source_pdf_filename" value="([0-9a-f]{32}\.pdf)"', resp.text).group(1)
+
+    db = client.session_factory()
+    assert db.query(StoredDocument).filter(StoredDocument.filename == name).one().content == b"%PDF-1.4 uploaded through the route"
+    db.close()
+
+    created = client.post("/invoices", json={
+        "direction": "incoming", "invoice_number": "FROM-UPLOAD", "vendor_id": 1,
+        "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+        "items": [{"description": "X", "quantity": 1, "unit_price": 5}], "source_pdf_filename": name,
+    }).json()
+
+    # ...and survives the server's disk being wiped: nothing under UPLOAD_DIR is involved
+    from app.core.config import UPLOAD_DIR
+    assert not (UPLOAD_DIR / name).exists()
+    got = client.get(f"/web/invoices/{created['id']}/source-pdf")
+    assert got.status_code == 200 and got.content == b"%PDF-1.4 uploaded through the route"
+    assert got.headers["content-type"] == "application/pdf"
+    assert "FROM-UPLOAD.pdf" in got.headers["content-disposition"]
+
+
+def test_a_client_cannot_point_an_invoice_at_an_arbitrary_server_file(client):
+    """The audit-adjacent hole: source_pdf_filename used to be joined onto the upload directory,
+    so '../something' downloaded any readable server file."""
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    for bad in ("../traversal_secret.txt", "..\\traversal_secret.txt", "/etc/passwd", "plain.pdf", "x" * 32 + ".exe"):
+        resp = client.post("/invoices", json={
+            "direction": "incoming", "invoice_number": "TRAV", "vendor_id": 1,
+            "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+            "items": [{"description": "X", "quantity": 1, "unit_price": 5}], "source_pdf_filename": bad,
+        })
+        assert resp.status_code == 422, bad
+
+
+def test_a_bad_filename_already_in_the_database_is_never_served(client):
+    """An invoice that got a traversal path before this fix must not leak it now."""
+    from pathlib import Path
+    from app.core.config import UPLOAD_DIR
+    from app.models.models import Invoice
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    secret = Path(UPLOAD_DIR).parent / "traversal_secret.txt"
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    secret.write_text("TOP SECRET SERVER FILE")
+    try:
+        created = client.post("/invoices", json={
+            "direction": "incoming", "invoice_number": "OLD-BAD", "vendor_id": 1,
+            "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+            "items": [{"description": "X", "quantity": 1, "unit_price": 5}],
+        }).json()
+        db = client.session_factory()
+        db.get(Invoice, created["id"]).source_pdf_filename = "../traversal_secret.txt"
+        db.commit()
+        db.close()
+
+        got = client.get(f"/web/invoices/{created['id']}/source-pdf")
+
+        assert got.status_code == 404 and b"TOP SECRET" not in got.content
+    finally:
+        secret.unlink(missing_ok=True)
+
+
+def test_deleting_an_invoice_through_the_api_removes_its_stored_document(client, monkeypatch):
+    import re
+    from app.models.models import StoredDocument
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    name = re.search(r'value="([0-9a-f]{32}\.pdf)"', _upload_with_stubbed_extraction(client, monkeypatch).text).group(1)
+    created = client.post("/invoices", json={
+        "direction": "incoming", "invoice_number": "DEL-DOC", "vendor_id": 1,
+        "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+        "items": [{"description": "X", "quantity": 1, "unit_price": 5}], "source_pdf_filename": name,
+    }).json()
+    assert client.delete(f"/invoices/{created['id']}").status_code == 204
+    db = client.session_factory()
+    assert db.query(StoredDocument).count() == 0
+    db.close()

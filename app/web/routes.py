@@ -16,6 +16,7 @@ import json
 import logging
 import mimetypes
 import uuid
+from pathlib import Path
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
@@ -35,7 +36,7 @@ from app.models.models import (
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
-from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service
+from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services.validation_service import InvoiceValidationError
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
@@ -392,12 +393,14 @@ async def web_new_invoice_upload(
     if len(file_bytes) > MAX_UPLOAD_SIZE_BYTES:
         return _blank_form_with_error(f"File is larger than the {MAX_UPLOAD_SIZE_MB}MB limit.")
 
-    # Save the original upload under a generated name - never the
+    # Keep the original upload, under a generated name - never the
     # client-supplied filename, which closes off path traversal
     # (e.g. "../../etc/passwd.pdf") entirely rather than trying to
-    # sanitize it.
-    saved_path = UPLOAD_DIR / f"{uuid.uuid4().hex}{ext}"
-    saved_path.write_bytes(file_bytes)
+    # sanitize it. It is stored in the DATABASE so it survives a redeploy
+    # (see document_service); documents abandoned before an invoice was
+    # created are cleared out after a grace period.
+    saved_name = document_service.save_document(db, DEFAULT_ORG_ID, file_bytes, ext)
+    document_service.purge_orphans(db)
 
     raw_text = ""
     image_bytes = None
@@ -405,13 +408,13 @@ async def web_new_invoice_upload(
         try:
             raw_text = extraction_service.extract_text_from_pdf(file_bytes)
         except Exception:
-            logger.exception("Failed to read PDF %s", saved_path)
+            logger.exception("Failed to read PDF %s", saved_name)
             return _blank_form_with_error("Could not read this PDF - it may be corrupted or password-protected.")
         if not extraction_service.has_extractable_text(raw_text):
             try:
                 image_bytes = extraction_service.render_pdf_page_to_image(file_bytes)
             except Exception:
-                logger.exception("Failed to render scanned PDF page %s", saved_path)
+                logger.exception("Failed to render scanned PDF page %s", saved_name)
                 return _blank_form_with_error("Could not read this PDF - it has no text layer, and the page itself couldn't be rendered as an image either.")
     else:
         image_bytes = file_bytes
@@ -498,7 +501,7 @@ async def web_new_invoice_upload(
         "raw_text": raw_text if extracted["method"] != "llm_vision" else None,
         "matched_vendor_id": matched_vendor_id,
         "matched_by": matched_by,
-        "saved_pdf_filename": saved_path.name,
+        "saved_pdf_filename": saved_name,
         "llm_backend_label": _llm_vision_backend_label() if extracted["method"] == "llm_vision" else _llm_backend_label(),
     }
 
@@ -1314,19 +1317,28 @@ def web_view_source_pdf(invoice_id: int, db: Session = Depends(get_db), current_
     if invoice is None or not invoice.source_pdf_filename:
         raise HTTPException(status_code=404, detail="No original document is linked to this invoice.")
 
-    file_path = UPLOAD_DIR / invoice.source_pdf_filename
-    if not file_path.exists():
-        # Exactly the scenario this fix was built to make visible instead
-        # of silent: a cloud redeploy wipes the ephemeral disk, but the
-        # database record survives - so this is a clear message, not a
-        # crash or a broken link that looks like a bug.
-        raise HTTPException(
-            status_code=404,
-            detail="This invoice has a linked document, but the file is no longer on disk "
-                   "(a free-tier cloud redeploy wipes locally-saved files - the extracted invoice data is unaffected).",
+    name = invoice.source_pdf_filename
+    document = document_service.get_document(db, invoice.organization_id, name)
+    if document is not None:
+        ext = Path(name).suffix
+        return Response(
+            content=document.content, media_type=document.media_type,
+            headers={"Content-Disposition": f'attachment; filename="{invoice.invoice_number}{ext}"'.replace("\r", "").replace("\n", "")},
         )
-    media_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
-    return FileResponse(file_path, media_type=media_type, filename=f"{invoice.invoice_number}{file_path.suffix}")
+
+    # Uploaded before documents were kept in the database: still served from
+    # disk if the file survived (read_legacy_file refuses anything that is not
+    # a generated name inside the upload directory).
+    legacy = document_service.read_legacy_file(name)
+    if legacy is not None:
+        media_type = mimetypes.guess_type(legacy.name)[0] or "application/octet-stream"
+        return FileResponse(legacy, media_type=media_type, filename=f"{invoice.invoice_number}{legacy.suffix}")
+
+    raise HTTPException(
+        status_code=404,
+        detail="This invoice has a linked document, but the file is no longer stored. It was uploaded before documents "
+               "were kept in the database and was on a server disk that has since been wiped - the extracted invoice data is unaffected.",
+    )
 
 
 @router.get("/invoices/{invoice_id}/pdf")
