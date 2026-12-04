@@ -256,7 +256,7 @@ def test_every_proposal_passes_its_own_invariants():
 
 def test_decisions_this_app_cannot_record_are_never_proposals():
     """Fees, overpayments, duplicates, refunds, not-yet-entered invoices:
-    no write-off or on-account credit exists, so always a person's call."""
+    a person's call (even a write-off is an explicit owner action, never a proposal)."""
     for scenario in SCENARIOS:
         res = run_scenario(scenario).resolution
         if res.best.hypothesis not in resolver.PAYABLE:

@@ -44,6 +44,7 @@ _MIGRATIONS = [
     ("invoices", "public_token", "VARCHAR(64)"),
     ("vendors", "tax_id", "VARCHAR(50)"),
     ("payments", "bank_transaction_id", "INTEGER"),
+    ("resolver_cases", "writeoff_gap", "NUMERIC(12, 2)"),
 ]
 
 # Separate from _MIGRATIONS above because a plain ADD COLUMN never

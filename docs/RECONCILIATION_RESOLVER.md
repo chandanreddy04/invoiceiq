@@ -15,7 +15,8 @@ evidence:
 |---|---|
 | Exact match, final instalment of a part-paid invoice, bundle of one party's invoices | yes, if clearly ahead |
 | Part payment (instalment) | yes, if clearly ahead and no full-settlement reading exists |
-| Short by a bank fee / discount, overpayment, duplicate of a recorded payment, refund, invoice not yet entered, unrelated | never - the app has no write-off or on-account credit, so these are explained and left to a person |
+| Short by a bank fee / discount | never a plain proposal, but an **owner** may *apply the payment and write the gap off* with a credit note (see below) |
+| Overpayment, duplicate of a recorded payment, refund, invoice not yet entered, unrelated | never - the app has no on-account credit, so these are explained and left to a person |
 
 Evidence it uses: invoice numbers in the memo, the customer/vendor named, how
 close the date is to the due date, **memo words that appear in one invoice's
@@ -43,6 +44,21 @@ transaction. A reading that breaks one cannot be a proposal.
   moves money for splits - which re-checks every line against the current remaining
   balance. Every accept and every refusal is written to the audit log.
 - The Resolver itself never writes a Payment (tested).
+
+## Writing off a short payment
+
+A payment a little short of what an invoice owes (a bank fee, an early-payment
+discount) is the commonest thing an accountant settles by hand. When the gap is
+within the fee policy, the invoice is identified by the memo or the party's name
+(not merely "the only one it could be"), and nothing blocks it, the panel offers
+**Apply & write off X** - to the account **owner only**. It re-checks the current
+ledger, then in one all-or-nothing step applies the money received and issues a
+numbered credit note for the gap (reason and bank transaction recorded), leaving
+the invoice paid. If either half fails, neither is recorded. It works the same way
+for a vendor bill paid short. Every write-off and every refusal is audit-logged.
+
+What is still not handled: **overpayments** (excess money has nowhere to live - there
+is no customer credit balance), refunds and duplicates stay with a person.
 
 ## What was measured
 
@@ -102,14 +118,14 @@ beats the plain-code arm with zero wrong-confident proposals.
 |---|---|---|
 | `RESOLVER_MAX_FEE_AMOUNT` / `RESOLVER_MAX_FEE_PERCENT` | 25.00 / 3.0 | a shortfall within both limits is read as a fee/discount (explained, never applied) |
 | `RESOLVER_OWNER_APPROVAL_ABOVE` | 5000.00 | above this, only an owner may Accept |
+| `RESOLVER_WRITEOFF_MIN_SCORE` | 0.60 | how sure the resolver must be which invoice a short payment belongs to before an owner is offered a write-off |
 | `RESOLVER_SCAN_LIMIT` | 100 | newest unmatched transactions resolved per page load |
 | `RESOLVER_AGENT_MAX_STEPS` / `_MAX_SECONDS` | 6 / 90 | budgets for the model loop |
 
 ## Known limits
 
-- No write-off or on-account credit exists in the app, so fees, discounts and
-  overpayments are explained but cannot be applied automatically. Suggested manual
-  route for a fee: issue a credit note for the gap, after which the payment matches.
+- There is no on-account (customer credit) balance, so an overpayment is explained
+  but cannot be applied; a person decides whether to refund it.
 - Line-item evidence trusts text from uploaded invoices. It is only ever
   compared as words (never followed), and a proposal still needs a person's click,
   but an invoice stuffed with a memo's likely words could pull a payment toward it.

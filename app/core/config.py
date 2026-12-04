@@ -161,3 +161,7 @@ RESOLVER_SCAN_LIMIT = int(os.getenv("RESOLVER_SCAN_LIMIT", "100"))
 # that was uploaded but never attached to an invoice is deleted after this
 # many days.
 DOCUMENT_ORPHAN_DAYS = int(os.getenv("DOCUMENT_ORPHAN_DAYS", "7"))
+
+# A short payment (bank fee, early-payment discount) may be written off by an
+# OWNER only when the resolver is at least this sure which invoice it paid.
+RESOLVER_WRITEOFF_MIN_SCORE = float(os.getenv("RESOLVER_WRITEOFF_MIN_SCORE", "0.60"))

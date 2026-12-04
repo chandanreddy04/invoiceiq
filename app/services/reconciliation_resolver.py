@@ -37,8 +37,11 @@ THE SCORING RULES (all deterministic; thresholds are named constants):
   _is_close_rival for why an amount-exact reading and an inexact one such
   as an instalment are not weighed on score alone).
 Fees, discounts, overpayments, duplicates, refunds and "invoice not yet
-entered" are NEVER proposals - this app has no write-off or on-account
-credit, so each needs a human decision; the resolver explains it instead.
+entered" are NEVER proposals - each needs a human decision; the resolver
+explains it instead. (A short payment that fits the fee policy and is well
+identified may be applied and written off by an OWNER, as an explicit action -
+see resolver_case_service.write_off_gap(). There is still no on-account
+credit, so an overpayment has nowhere to go.)
 """
 
 from dataclasses import dataclass, field
@@ -94,8 +97,9 @@ _BASE_SCORE = {
 
 _NEEDS_DECISION = {
     Hypothesis.FEE_OR_DISCOUNT: (
-        "Looks like a payment short by a bank fee or discount. This app has no write-off, so a person "
-        "must decide: issue a credit note for the gap, then it matches exactly."
+        "Looks like a payment short by a bank fee or discount. A person must decide: if the shortfall is "
+        "accepted, the account owner can apply the payment and write the gap off with a credit note; "
+        "otherwise follow up for the difference."
     ),
     Hypothesis.OVERPAYMENT: (
         "Looks like an overpayment. This app has no on-account credit, so a person must decide what to "

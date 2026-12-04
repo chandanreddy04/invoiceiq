@@ -79,6 +79,16 @@
                     <ul style="margin:0.25rem 0 0 1.1rem; padding:0;">{% for alt in rc.alternatives %}<li class="confidence">{{ alt.summary }} (score {{ alt.score }})</li>{% endfor %}</ul>
                 </details>
                 {% endif %}
+                {% if rc.writeoff_gap %}
+                <div style="margin-top:0.35rem;">
+                    <span class="confidence">This looks like a short payment: <strong>{{ rc.writeoff_gap }} {{ txn.currency }}</strong> less than the invoice owes, small enough to be a bank fee or discount. You can apply the money received and write the {{ rc.writeoff_gap }} off with a credit note, so the invoice ends paid.</span><br>
+                    {% if is_owner %}
+                    <form method="post" action="/web/reconciliation/{{ txn.id }}/write-off-gap" style="display:inline;" onsubmit="return confirm('Apply the payment and write off {{ rc.writeoff_gap }} {{ txn.currency }} with a credit note? This gives up that amount.');"><button type="submit" style="font-size:0.85em;">🧾 Apply &amp; write off {{ rc.writeoff_gap }}</button></form>
+                    {% else %}
+                    <span class="confidence">⚠️ Only the account owner can write off a short payment.</span>
+                    {% endif %}
+                </div>
+                {% endif %}
                 {% if rc.status == 'proposal' %}
                     {% if txn.amount|abs > owner_limit and not is_owner %}
                     <span class="confidence">⚠️ Above {{ owner_limit }}: only the account owner can accept this.</span>

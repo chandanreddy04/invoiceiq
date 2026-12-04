@@ -28,9 +28,10 @@ from sqlalchemy.orm import Session
 
 from app.agents import cash_application_agent
 from app.core import config
-from app.models.models import BankTransaction, ResolverCase, SuggestedAllocation
+from app.models.models import BankTransaction, Invoice, PaymentStatus, ResolverCase, SuggestedAllocation
+from app.services import balance_service, credit_note_service
 from app.services import reconciliation_resolver as resolver
-from app.services.reconciliation_resolver import Resolution
+from app.services.reconciliation_resolver import Hypothesis, Resolution
 
 
 # ----------------------------------------------------------------- storing
@@ -39,6 +40,25 @@ def _allocations(candidate) -> list[dict]:
         {"invoice_id": a.invoice_id, "invoice_number": a.invoice_number, "amount": str(a.amount)}
         for a in (candidate.allocations if candidate else [])
     ]
+
+
+def writeoff_offer(resolution: Resolution) -> Decimal | None:
+    """The gap an owner may write off, if this resolution offers one - else None.
+
+    Offered only when the best reading is a single-invoice short payment that is
+    small (the resolver's own fee/discount policy produced it), has no violations
+    (not a blocked invoice) and is identified with real evidence - the memo cites
+    the invoice or names its customer/vendor - rather than merely "the only
+    invoice it could be". Writing off money is only as safe as knowing WHICH
+    invoice was paid."""
+    best = resolution.best
+    if (
+        best is None or best.hypothesis != Hypothesis.FEE_OR_DISCOUNT or best.violations
+        or len(best.allocations) != 1 or best.invoice_gap <= 0
+        or best.score < config.RESOLVER_WRITEOFF_MIN_SCORE
+    ):
+        return None
+    return best.invoice_gap
 
 
 def save_resolution(db: Session, org_id: int, resolution: Resolution) -> ResolverCase:
@@ -60,6 +80,7 @@ def save_resolution(db: Session, org_id: int, resolution: Resolution) -> Resolve
         for c in resolution.alternatives
     ])
     case.source = "scripted"
+    case.writeoff_gap = writeoff_offer(resolution)
     return case
 
 
@@ -69,6 +90,7 @@ def case_view(case: ResolverCase) -> dict:
         "status": case.status, "hypothesis": case.hypothesis.replace("_", " "), "score": case.score, "reason": case.reason,
         "allocations": json.loads(case.allocations_json), "evidence": json.loads(case.evidence_json),
         "alternatives": json.loads(case.alternatives_json),
+        "writeoff_gap": case.writeoff_gap,
     }
 
 
@@ -139,3 +161,58 @@ def accept_case(db: Session, org_id: int, txn: BankTransaction, is_owner: bool) 
     case.decision = "accepted"
     db.commit()
     return AcceptResult(True, "accepted", tuple(line.invoice_id for line in fresh.best.allocations))
+
+
+def write_off_gap(db: Session, org_id: int, txn: BankTransaction, user_email: str, is_owner: bool) -> AcceptResult:
+    """Record a short payment as received IN FULL SETTLEMENT: apply the money
+    that arrived to the invoice, and write the small gap off with a credit
+    note, so the invoice ends paid. OWNER ONLY - a write-off gives up money
+    the customer owes (or, on a vendor bill, takes a discount the vendor
+    allowed), which is a bigger decision than applying a payment.
+
+    Re-derived from the current ledger first, like accept_case(); refused if
+    the offer is gone or different. Payment and credit note are written in ONE
+    transaction: if either part fails, neither is recorded. Codes:
+      written_off | not_open | no_writeoff | changed | needs_owner | stale"""
+    if txn.status != "unmatched":
+        return AcceptResult(False, "not_open")
+    case = db.query(ResolverCase).filter(ResolverCase.bank_transaction_id == txn.id).first()
+    if case is None or case.writeoff_gap is None:
+        return AcceptResult(False, "no_writeoff")
+
+    fresh = resolver.resolve_transaction(db, org_id, txn)
+    gap = writeoff_offer(fresh)
+    shown = {(a["invoice_id"], Decimal(a["amount"])) for a in json.loads(case.allocations_json)}
+    if gap is None or gap != Decimal(case.writeoff_gap) or {(a.invoice_id, a.amount) for a in fresh.best.allocations} != shown:
+        save_resolution(db, org_id, fresh)
+        db.commit()
+        return AcceptResult(False, "changed")
+    if not is_owner:
+        return AcceptResult(False, "needs_owner")
+
+    line = fresh.best.allocations[0]
+    invoice = db.get(Invoice, line.invoice_id)
+    try:
+        db.query(SuggestedAllocation).filter(SuggestedAllocation.bank_transaction_id == txn.id).delete()
+        db.add(SuggestedAllocation(bank_transaction_id=txn.id, invoice_id=invoice.id, amount=line.amount, kind="resolver"))
+        db.flush()
+        if not cash_application_agent.apply_allocation(db, txn):
+            db.rollback()
+            return AcceptResult(False, "stale")
+        note = credit_note_service.create_credit_note(
+            db, org_id, invoice,
+            reason=(f"Short payment written off (bank fee or discount): {line.amount} received on {txn.transaction_date} "
+                    f"(bank transaction #{txn.id}), {gap} short of the amount owed."),
+            amount=gap, created_by=user_email, commit=False,
+        )
+        if balance_service.remaining_balance(db, invoice) != 0:
+            raise credit_note_service.CreditNoteError("the invoice would not be fully settled")
+        invoice.payment_status = PaymentStatus.paid
+        txn.suggested_invoice_id = None
+        case.decision = "written_off"
+        case.decided_by = user_email
+        db.commit()
+    except credit_note_service.CreditNoteError:
+        db.rollback()                       # the payment is rolled back with it: all or nothing
+        return AcceptResult(False, "stale")
+    return AcceptResult(True, "written_off", (invoice.id,))

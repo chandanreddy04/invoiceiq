@@ -333,7 +333,7 @@ SCENARIOS: list[Scenario] = [
     ),
     Scenario(
         "fee_short_pay",
-        "985 against 1000 owed: a 15 shortfall that looks like a bank fee. Needs a decision (no write-off in this app).",
+        "985 against 1000 owed: a 15 shortfall that looks like a bank fee. Needs a decision (an owner may write the gap off).",
         _fee_short_pay, "needs_review", Hypothesis.FEE_OR_DISCOUNT,
     ),
     Scenario(

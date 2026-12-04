@@ -519,7 +519,11 @@ class ResolverCase(Base):
     evidence_json = Column(Text, nullable=False, default="[]")       # [str]
     alternatives_json = Column(Text, nullable=False, default="[]")   # [{hypothesis, summary, score}]
     source = Column(String(20), nullable=False, default="scripted")  # "scripted" | "model"
-    decision = Column(String(20), nullable=True)                     # "accepted" | None
+    # Set only when the best reading is a short payment small enough, and well
+    # enough identified, that an owner may write the gap off (see
+    # resolver_case_service.writeoff_offer). The amount that would be credited.
+    writeoff_gap = Column(Numeric(12, 2), nullable=True)
+    decision = Column(String(20), nullable=True)                     # "accepted" | "written_off" | None
     decided_by = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=utcnow_naive)
     updated_at = Column(DateTime, default=utcnow_naive, onupdate=utcnow_naive)

@@ -61,7 +61,11 @@ def remaining_creditable(db: Session, invoice: Invoice) -> Decimal:
     return balance_service.remaining_balance(db, invoice)
 
 
-def create_credit_note(db: Session, org_id: int, invoice: Invoice, reason: str, amount: Decimal, created_by: str) -> CreditNote:
+def create_credit_note(
+    db: Session, org_id: int, invoice: Invoice, reason: str, amount: Decimal, created_by: str, commit: bool = True,
+) -> CreditNote:
+    """commit=False leaves the note pending in the session so a caller can make it part of a larger
+    all-or-nothing change (the resolver's write-off records a payment AND this note together)."""
     if amount <= 0:
         raise CreditNoteError("Credit note amount must be greater than zero.")
     remaining = remaining_creditable(db, invoice)
@@ -78,6 +82,9 @@ def create_credit_note(db: Session, org_id: int, invoice: Invoice, reason: str, 
         created_by=created_by,
     )
     db.add(note)
-    db.commit()
-    db.refresh(note)
+    if commit:
+        db.commit()
+        db.refresh(note)
+    else:
+        db.flush()
     return note

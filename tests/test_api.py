@@ -2079,3 +2079,55 @@ def test_deleting_an_invoice_through_the_api_removes_its_stored_document(client,
     db = client.session_factory()
     assert db.query(StoredDocument).count() == 0
     db.close()
+
+
+# --- Writing off a short payment from the Reconciliation page ---------------------
+
+def _seed_short_payment(client):
+    from app.models.models import Organization
+    from scripts.resolver_scenarios import Ledger
+    db = client.session_factory()
+    ledger = Ledger(db, org=db.get(Organization, 1))
+    ledger.invoice("INV-10001", ledger.customer("Acme Corporation"), "1000.00")
+    txn_id = ledger.bank("985.00", "ACME CORPORATION INV-10001").id
+    db.close()
+    return txn_id
+
+
+def test_the_owner_sees_and_uses_the_write_off_button(client):
+    from app.models.models import AuditLog, CreditNote, Payment
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    txn_id = _seed_short_payment(client)
+
+    page = client.get("/web/reconciliation").text
+    assert "short payment" in page and f"/web/reconciliation/{txn_id}/write-off-gap" in page
+
+    resp = client.post(f"/web/reconciliation/{txn_id}/write-off-gap", follow_redirects=False)
+    assert resp.headers["location"].endswith("msg=written_off")
+    db = client.session_factory()
+    assert db.query(CreditNote).one().amount == 15 and db.query(Payment).one().amount == 985
+    assert db.query(AuditLog).filter(AuditLog.action == "write_off_gap", AuditLog.entity_id == txn_id).count() == 1
+    db.close()
+    assert "written off with a credit note" in client.get(resp.headers["location"]).text
+
+
+def test_a_bookkeeper_gets_no_button_and_a_forged_click_changes_nothing(client):
+    from app.models.models import AuditLog, CreditNote, Payment
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    txn_id = _seed_short_payment(client)
+
+    page = client.get("/web/reconciliation").text
+    assert "Only the account owner can write off" in page
+    assert f"/web/reconciliation/{txn_id}/write-off-gap" not in page
+
+    resp = client.post(f"/web/reconciliation/{txn_id}/write-off-gap", follow_redirects=False)
+    assert resp.headers["location"].endswith("msg=writeoff_needs_owner")
+    db = client.session_factory()
+    assert db.query(CreditNote).count() == 0 and db.query(Payment).count() == 0
+    assert db.query(AuditLog).filter(AuditLog.action == "write_off_gap_refused_needs_owner").count() == 1
+    db.close()
+
+
+def test_writing_off_requires_login(client):
+    resp = client.post("/web/reconciliation/1/write-off-gap", follow_redirects=False)
+    assert resp.status_code in (302, 303, 307) and "login" in resp.headers["location"]

@@ -970,6 +970,11 @@ _RESOLVER_NOTICES = {
     "stale": ("", "Nothing was applied: an invoice no longer owes that amount (it may have been paid, credited or rejected). The page now shows the current picture."),
     "needs_owner": ("", "Nothing was applied: this amount is above the owner-approval limit. Ask the account owner to accept it."),
     "no_proposal": ("", "There is no proposal to accept for that transaction."),
+    "written_off": ("success", "Done. The payment was applied and the short amount was written off with a credit note; the invoice is now paid."),
+    "no_writeoff": ("", "There is no write-off to make for that transaction."),
+    "writeoff_needs_owner": ("", "Nothing was written off: only the account owner can write off a short payment."),
+    "writeoff_changed": ("", "Nothing was written off: the ledger changed since this was offered, so it was re-checked and is shown again below."),
+    "writeoff_stale": ("", "Nothing was written off or applied: the invoice no longer owes what it did (it may have been paid, credited or rejected)."),
     "not_open": ("", "That transaction is no longer waiting for review."),
 }
 
@@ -1060,6 +1065,24 @@ def web_reconciliation_accept_resolution(txn_id: int, db: Session = Depends(get_
         current_user.email, {"invoice_ids": list(outcome.invoice_ids)} if outcome.ok else None,
     )
     return RedirectResponse(f"/web/reconciliation?msg={outcome.code}", status_code=303)
+
+
+@router.post("/reconciliation/{txn_id}/write-off-gap")
+def web_reconciliation_write_off_gap(txn_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+    """Owner-only. Applies a short payment and writes the small gap off with a
+    credit note, in one all-or-nothing step. See resolver_case_service.write_off_gap()."""
+    txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
+    if txn is None:
+        return RedirectResponse("/web/reconciliation", status_code=303)
+    outcome = resolver_case_service.write_off_gap(
+        db, DEFAULT_ORG_ID, txn, user_email=current_user.email, is_owner=current_user.role == UserRole.owner,
+    )
+    _audit(
+        db, "bank_transaction", txn_id, "write_off_gap" if outcome.ok else f"write_off_gap_refused_{outcome.code}",
+        current_user.email, {"invoice_ids": list(outcome.invoice_ids)} if outcome.ok else None,
+    )
+    code = f"writeoff_{outcome.code}" if outcome.code in ("needs_owner", "changed", "stale") else outcome.code
+    return RedirectResponse(f"/web/reconciliation?msg={code}", status_code=303)
 
 
 @router.post("/reconciliation/{txn_id}/ignore")
