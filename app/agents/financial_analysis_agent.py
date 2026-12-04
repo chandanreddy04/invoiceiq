@@ -42,10 +42,12 @@ import re
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.models.models import Customer, Vendor
 from app.schemas.query_intent import QueryIntent
-from app.services import fx_rate_service
+from app.services import balance_service, fx_rate_service
 from app.services.llm_client import LLMUnavailableError, chat
 from app.tools import invoice_tools
+from app.tools.reconciliation_tools import content_words
 
 logger = logging.getLogger(__name__)
 
@@ -379,7 +381,9 @@ def format_answer(intent: QueryIntent, results) -> str:
     lines = [f"Found {len(invoices)} matching invoice(s):"]
     for inv in invoices:
         party = inv.vendor.name if inv.vendor else (inv.customer.name if inv.customer else "unknown")
-        lines.append(f"- #{inv.invoice_number} ({party}): ${inv.total} {inv.currency}, due {inv.due_date}, {inv.payment_status.value}")
+        owed = balance_service.balance_due(inv)
+        still_owed = f", {owed} still owed" if owed != inv.total and inv.payment_status.value != "paid" else ""
+        lines.append(f"- #{inv.invoice_number} ({party}): ${inv.total} {inv.currency}{still_owed}, due {inv.due_date}, {inv.payment_status.value}")
     return "\n".join(lines)
 
 
@@ -421,22 +425,192 @@ def _correct_ranking_intent(question: str, intent: QueryIntent) -> QueryIntent:
     })
 
 
+# ---------------------------------------------------------------------------
+# Making failures explicit. The 2026-09-06 QA audit asked "Show paid outgoing
+# invoices" and got a business-wide summary; asked again, it got all 20
+# invoices - both presented as if they answered the question, with nothing to
+# say they didn't. The cause is the model dropping a filter (or being
+# unreachable) and the code carrying on regardless.
+#
+# Two deterministic layers fix that, in the same spirit as
+# _correct_ranking_intent: words with a closed meaning ("paid", "outgoing",
+# "overdue", an amount after "over"/"under", a vendor's own name) are checked
+# against what the model extracted, and where the model missed one it is
+# applied and SAID so. Whatever still cannot be read is reported as such
+# instead of being answered with something else.
+#
+#   status "ok"        the model's reading stood
+#   status "adjusted"  a safety net added or changed something; notes say what
+#   status "fallback"  the model could not be used; the general summary shown
+#                      is NOT an answer to the question and is labelled so
+#   status "unclear"   nothing to filter by was found; nothing is listed
+# ---------------------------------------------------------------------------
+
+_SHOW_WORDS = re.compile(r"\b(show|list|find|which|display|give me)\b", re.IGNORECASE)
+_ALL_WORDS = re.compile(r"\b(all|every|everything|each)\b", re.IGNORECASE)
+_MONEY = r"\$?\s?(\d[\d,]*(?:\.\d+)?)"
+_MIN_AMOUNT = re.compile(r"\b(?:over|above|more than|greater than|at least|exceeding)\s+" + _MONEY, re.IGNORECASE)
+_MAX_AMOUNT = re.compile(r"\b(?:under|below|less than|at most|no more than)\s+" + _MONEY, re.IGNORECASE)
+
+
+def _named_party(db: Session, org_id: int, question: str) -> str | None:
+    """A vendor/customer whose name (ignoring filler words like Co./Inc.) appears in the question."""
+    q_words = content_words(question)
+    best, best_len = None, 0
+    for model in (Vendor, Customer):
+        for party in db.query(model).filter(model.organization_id == org_id).all():
+            words = content_words(party.name)
+            if words and words <= q_words and len(words) > best_len:
+                best, best_len = party.name, len(words)
+    return best
+
+
+def _status_words(q: str) -> set[str]:
+    found = set()
+    if re.search(r"\bunpaid\b", q):
+        found.add("unpaid")
+    if re.search(r"\bpartially[ _]paid\b", q):
+        found.add("partially_paid")
+    if re.search(r"(?<!un)(?<!partially )(?<!partially_)\bpaid\b", q):
+        found.add("paid")
+    return found
+
+
+def reconcile_intent(db: Session, org_id: int, question: str, intent: QueryIntent) -> tuple[QueryIntent, list[str]]:
+    """Checks what the model extracted against words in the question whose
+    meaning is closed, and applies any it missed. Returns (intent, notes);
+    notes are plain sentences for the person asking. Never removes a filter
+    the model set, except a status that directly contradicts an explicit
+    status word."""
+    q = question.lower()
+    updates: dict = {}
+    notes: list[str] = []
+
+    statuses = _status_words(q)
+    if len(statuses) == 1:
+        (status,) = statuses
+        if intent.payment_status != status:
+            updates["payment_status"] = status
+            notes.append(f"Filtered to {status.replace('_', ' ')} invoices because your question says \"{status.replace('_', ' ')}\".")
+    if re.search(r"\boverdue\b", q) and not intent.overdue_only:
+        updates["overdue_only"] = True
+        notes.append("Filtered to overdue invoices because your question says \"overdue\".")
+
+    for word in ("outgoing", "incoming"):
+        if re.search(rf"\b{word}\b", q) and intent.direction != word:
+            updates["direction"] = word
+            notes.append(f"Filtered to {word} invoices because your question says \"{word}\".")
+
+    if re.search(r"\b(suspicious|risky|flagged|fraud\w*)\b", q) and not intent.risky_only:
+        updates["risky_only"] = True
+        notes.append("Filtered to flagged/suspicious invoices because of the words in your question.")
+
+    if intent.min_total is None and (m := _MIN_AMOUNT.search(question)):
+        updates["min_total"] = float(m.group(1).replace(",", ""))
+        notes.append(f"Applied a minimum amount of {updates['min_total']:g} from \"{m.group(0).strip()}\".")
+    if intent.max_total is None and (m := _MAX_AMOUNT.search(question)):
+        updates["max_total"] = float(m.group(1).replace(",", ""))
+        notes.append(f"Applied a maximum amount of {updates['max_total']:g} from \"{m.group(0).strip()}\".")
+
+    if not intent.party_name and not intent.wants_aggregate:
+        party = _named_party(db, org_id, question)
+        if party:
+            updates["party_name"] = party
+            notes.append(f"Looked at {party}'s invoices because your question names them.")
+
+    merged = intent.model_copy(update=updates) if updates else intent
+
+    # A "show/list" question that now carries filters wants the invoices, not a total.
+    if merged.wants_summary and not merged.wants_aggregate and _has_filters(merged) and (
+        _SHOW_WORDS.search(question) or merged.party_name
+    ):
+        merged = merged.model_copy(update={"wants_summary": False})
+        notes.append("Listed the matching invoices rather than a single total, since your question names specific ones.")
+    return merged, notes
+
+
+def _has_filters(intent: QueryIntent) -> bool:
+    return bool(
+        intent.payment_status or intent.overdue_only or intent.direction or intent.party_name or intent.invoice_number
+        or intent.category or intent.risky_only or intent.min_total is not None or intent.max_total is not None
+    )
+
+
+def describe_intent(intent: QueryIntent) -> list[str]:
+    """The reading, in plain English - shown to the person so they can see what was actually asked."""
+    if intent.wants_aggregate:
+        return [f"Rank by {intent.aggregate_by}: {intent.aggregate_metric or 'total'}, {intent.aggregate_order or 'highest'} first"]
+    if intent.wants_summary:
+        return ["Overall totals (what you owe, what you are owed, what is overdue)"]
+    parts = []
+    if intent.direction:
+        parts.append(f"{intent.direction} invoices")
+    if intent.payment_status:
+        parts.append(f"status: {intent.payment_status.replace('_', ' ')}")
+    if intent.overdue_only:
+        parts.append("overdue")
+    if intent.risky_only:
+        parts.append("flagged as risky")
+    if intent.party_name:
+        parts.append(f"with {intent.party_name}")
+    if intent.invoice_number:
+        parts.append(f"number contains {intent.invoice_number}")
+    if intent.category:
+        parts.append(f"category: {intent.category}")
+    if intent.min_total is not None:
+        parts.append(f"at least {intent.min_total:g}")
+    if intent.max_total is not None:
+        parts.append(f"at most {intent.max_total:g}")
+    return parts or ["No filters - every invoice"]
+
+
+_UNCLEAR_ANSWER = (
+    "I couldn't tell what to filter or total by, so I haven't listed anything. Try naming a status "
+    "(paid, unpaid, overdue), a direction (incoming or outgoing), a vendor or customer, a category, "
+    "or an amount (\"over 500\") - or ask \"what do I owe?\" for the overall totals."
+)
+_FALLBACK_NOTE = (
+    "The AI service could not be used for this question (it was unreachable or gave an unusable reply), so I could "
+    "not read what you asked. The totals below are a general summary, NOT an answer to your question."
+)
+
+
 def answer_question(db: Session, org_id: int, question: str) -> dict:
+    """Returns the answer plus how it was reached: `status` (ok | adjusted |
+    fallback | unclear), `notes` (plain sentences about anything the safety
+    nets changed or could not do) and `interpretation` (the filters actually
+    applied, in plain English). See the block comment above."""
     # is_compound_question() decides deterministically which extraction
     # path runs - the single fast call for the common case, several small
     # ones for a question that measurably breaks the single call. Neither
     # path is ever chosen by the model itself.
     parse = parse_intent_decomposed if is_compound_question(question) else parse_intent
+    status, notes = "ok", []
     try:
         intent = parse(question)
     except LLMUnavailableError:
-        intent = QueryIntent(wants_summary=True)  # graceful fallback: at least give something useful
+        intent = QueryIntent(wants_summary=True)
+        status, notes = "fallback", [_FALLBACK_NOTE]
     else:
         # Only applied when the LLM actually responded - a genuinely
-        # unavailable LLM stays an honest "here's a summary" fallback,
-        # not silently upgraded into an aggregate answer with no real
-        # parsing behind it.
-        intent = _correct_ranking_intent(question, intent)
+        # unavailable LLM stays an honest, LABELLED summary fallback, not
+        # silently upgraded into an aggregate answer with no real parsing
+        # behind it.
+        ranked = _correct_ranking_intent(question, intent)
+        if ranked != intent:
+            notes.append("Treated this as a ranking question because it uses a word like most/least/highest/lowest.")
+        intent, extra = reconcile_intent(db, org_id, question, ranked)
+        notes += extra
+        if notes:
+            status = "adjusted"
+
+    if status != "fallback" and not (
+        intent.wants_aggregate or intent.wants_summary or _has_filters(intent) or _ALL_WORDS.search(question)
+    ):
+        return {
+            "question": question, "intent": intent.model_dump(), "answer": _UNCLEAR_ANSWER, "result_count": 0,
+            "status": "unclear", "notes": notes, "interpretation": [],
+        }
 
     if intent.wants_aggregate and intent.aggregate_by:
         results = invoice_tools.aggregate_invoices(
@@ -461,6 +635,7 @@ def answer_question(db: Session, org_id: int, question: str) -> dict:
             category=intent.category,
             risky_only=intent.risky_only,
         )
+        balance_service.with_balance_due(db, results)      # so the list can say what is still owed
 
     if intent.wants_aggregate and intent.aggregate_by:
         result_count = sum(len(rows) for rows in results.values())
@@ -474,4 +649,7 @@ def answer_question(db: Session, org_id: int, question: str) -> dict:
         "intent": intent.model_dump(),
         "answer": format_answer(intent, results),
         "result_count": result_count,
+        "status": status,
+        "notes": notes,
+        "interpretation": [] if status == "fallback" else describe_intent(intent),
     }

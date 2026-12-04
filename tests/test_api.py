@@ -1949,3 +1949,34 @@ def test_the_web_edit_form_shows_the_error_and_keeps_the_invoice_for_a_duplicate
     }, follow_redirects=False)
     assert resp.status_code == 422 and "already exists" in resp.text
     assert client.get(f"/invoices/{second['id']}").json()["invoice_number"] == "WEB-SECOND"
+
+
+
+# --- The assistant page says when it did not answer the question ------------------
+
+def test_the_assistant_page_warns_when_the_ai_service_is_down(client, monkeypatch):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    import ollama
+
+    def down(*a, **k):
+        raise ConnectionError("down")
+    monkeypatch.setattr(ollama, "chat", down)
+
+    html = client.post("/web/assistant", data={"question": "Show paid outgoing invoices"}).text
+
+    assert "This is NOT an answer to your question" in html
+
+
+def test_the_assistant_page_shows_what_it_adjusted_and_how_it_read_the_question(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    # this file's stand-in model returns an empty reading for every question
+    html = client.post("/web/assistant", data={"question": "Show paid outgoing invoices"}).text
+    assert "I adjusted how I read your question" in html
+    assert "How I read it:" in html and "outgoing invoices" in html and "status: paid" in html
+
+
+def test_the_assistant_page_says_when_it_could_not_tell_what_was_meant(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    html = client.post("/web/assistant", data={"question": "Tell me something interesting"}).text
+    assert "tell what you meant" in html.replace("&#39;", "'") or "t tell what you meant" in html.replace("&#39;", "'")
+    assert "- #" not in html

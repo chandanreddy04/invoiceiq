@@ -113,7 +113,10 @@ def route_query(db: Session, org_id: int, question: str) -> dict:
         lambda: financial_analysis_agent.answer_question(db, org_id, question),
         input_summary=question[:200],
     )
-    return result or {"question": question, "answer": "The assistant is unavailable right now.", "result_count": 0}
+    return result or {
+        "question": question, "intent": {}, "answer": "The assistant hit an error and could not answer this question. Nothing was changed; please try again.",
+        "result_count": 0, "status": "error", "notes": ["The assistant failed while handling this question (details are in Agent Activity)."], "interpretation": [],
+    }
 
 
 def run_collections_scan(db: Session, org_id: int) -> dict:
