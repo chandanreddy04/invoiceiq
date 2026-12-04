@@ -80,7 +80,21 @@ synonym cases - and taking that room means relaxing the relevance rule, which
 trades missed cases for confident mistakes. Do not enable it for real use until the
 evaluation in `scripts/evaluate_resolver_agent.py` shows it beating the plain-code
 arm with no wrong-confident proposals, on a model you intend to deploy.
-Local CPU models took 50-110 s per case.
+
+**Measured (phi3.5, local CPU, 28 cases plain amount/name matching cannot settle):**
+
+| Arm | Correct | Missed | Wrong-confident | Avg time |
+|---|---|---|---|---|
+| Scripted + line-item words (now the resolver itself) | 24 | 4 | 0 | ~0.1 s |
+| Model loop, production gate | 12 | 16 | 0 | 71 s |
+| Model loop, relevance rule off | 10 | 12 | 6 | 64 s |
+
+The model was strictly worse than plain code. With the relevance rule off it also
+made 6 confident wrong proposals, including two that picked the invoice whose line
+item contained injected instructions. Verdict: the loop stays out of the app. It is
+kept as an evaluation harness only; revisit with a stronger model, and only if it
+beats the plain-code arm with zero wrong-confident proposals.
+(A third, larger model was not tried - local CPU runs were 50-110 s per case.)
 
 ## Settings (`.env`)
 
@@ -109,6 +123,6 @@ Local CPU models took 50-110 s per case.
   *billed*. Stripe refunds and disputes are not handled (no event is consumed for
   them), and a payment in a different currency than the invoice is flagged in the
   audit log, not recorded.
-- The JSON API is unauthenticated (documented elsewhere); the resolver panel and
-  accept route are on the authenticated web UI only.
+- The resolver panel and accept route exist in the authenticated web UI only; there
+  is no JSON endpoint for them (the JSON API itself now requires a login).
 - FX differences and per-party payment history are not yet used as evidence.

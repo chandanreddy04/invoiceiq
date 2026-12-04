@@ -19,6 +19,25 @@ from app.security.auth import hash_password
 OWNER_EMAIL, OWNER_PASSWORD = "owner@test.example", "owner-pass-123"
 BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD = "bookkeeper@test.example", "bookkeeper-pass-123"
 
+_API_PREFIXES = ("/invoices", "/customers", "/vendors")
+
+
+class ApiTestClient(TestClient):
+    """The JSON API requires a login (same session cookie as the web UI).
+    Most of this file exercises what the API DOES, not that it is gated,
+    so by default a call to an API path with no session yet signs in as the
+    owner first - exactly what a real client has to do. A test that is about
+    the gate itself sets client.auto_login = False, and a test that signs
+    in as someone else (a bookkeeper) keeps that session."""
+
+    auto_login = True
+
+    def request(self, method, url, *args, **kwargs):
+        path = str(url).split("?")[0]
+        if self.auto_login and path.startswith(_API_PREFIXES) and "session" not in self.cookies:
+            super().request("POST", "/web/login", data={"email": OWNER_EMAIL, "password": OWNER_PASSWORD, "next": "/web/dashboard"}, follow_redirects=False)
+        return super().request(method, url, *args, **kwargs)
+
 
 @pytest.fixture
 def client(monkeypatch):
@@ -60,7 +79,7 @@ def client(monkeypatch):
     import ollama
     monkeypatch.setattr(ollama, "chat", _fake_chat)
 
-    with TestClient(app) as c:
+    with ApiTestClient(app) as c:
         c.session_factory = TestSessionLocal  # lets tests inspect DB state the API doesn't return directly
         yield c
 
@@ -689,18 +708,146 @@ def test_payment_narration_stream_returns_sse_chunks(client):
     assert "event: done" in stream_resp.text
 
 
-def test_json_api_is_not_gated_by_login(client):
-    """Documented limitation (see README): the JSON API has no auth of
-    its own, unlike the web UI. Asserted explicitly (not just implied
-    by other tests never calling _login()) so that if auth is added to
-    the API later, this test fails loudly and has to be updated
-    on purpose, rather than nobody noticing the behavior changed."""
-    resp = client.post("/invoices", json={
-        "direction": "incoming", "invoice_number": "NO-AUTH-1", "vendor_id": 1,
-        "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
-        "items": [{"description": "X", "quantity": 1, "unit_price": 5}],
-    })
-    assert resp.status_code == 201  # succeeds with zero authentication
+_NEW_INVOICE = {
+    "direction": "incoming", "invoice_number": "AUTH-1", "vendor_id": 1,
+    "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+    "items": [{"description": "X", "quantity": 1, "unit_price": 5}],
+}
+
+
+@pytest.mark.parametrize("method,path,body", [
+    ("get", "/invoices", None), ("get", "/invoices/1", None), ("post", "/invoices", _NEW_INVOICE),
+    ("put", "/invoices/1", {"payment_status": "paid"}), ("delete", "/invoices/1", None),
+    ("get", "/customers", None), ("get", "/customers/1", None), ("post", "/customers", {"name": "X", "email": "x@x.example"}),
+    ("get", "/vendors", None), ("get", "/vendors/1", None), ("post", "/vendors", {"name": "X", "email": "x@x.example"}),
+])
+def test_every_json_api_route_requires_a_login(client, method, path, body):
+    """The QA audit's #1 finding: anonymous requests could list every invoice (public pay tokens
+    included) and change payment_status. Now each is a JSON 401 - not a redirect, and no change."""
+    client.auto_login = False
+    resp = getattr(client, method)(path, **({"json": body} if body is not None else {}), follow_redirects=False)
+    assert resp.status_code == 401
+    assert resp.headers["content-type"].startswith("application/json")
+    assert "Authentication required" in resp.json()["detail"]
+
+
+def test_an_anonymous_api_call_changes_nothing(client):
+    from app.models.models import Invoice
+    client.auto_login = False
+    client.post("/invoices", json=_NEW_INVOICE)
+    client.put("/invoices/1", json={"payment_status": "paid"})
+    db = client.session_factory()
+    assert db.query(Invoice).count() == 0
+    db.close()
+
+
+def test_a_forged_or_expired_session_is_rejected_by_the_api(client):
+    client.auto_login = False
+    client.cookies.set("session", "not-a-real-token")
+    assert client.get("/invoices").status_code == 401
+
+
+def test_a_logged_in_user_can_use_the_api(client):
+    client.auto_login = False
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert client.post("/invoices", json=_NEW_INVOICE).status_code == 201
+    assert len(client.get("/invoices").json()) == 1
+
+
+def test_api_writes_are_audited_with_who_did_them(client):
+    from app.models.models import AuditLog
+    client.auto_login = False
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    invoice_id = client.post("/invoices", json=_NEW_INVOICE).json()["id"]
+    client.put(f"/invoices/{invoice_id}", json={"payment_status": "paid"})
+    client.delete(f"/invoices/{invoice_id}")
+    db = client.session_factory()
+    rows = db.query(AuditLog).filter(AuditLog.entity_type == "invoice", AuditLog.entity_id == invoice_id).order_by(AuditLog.id).all()
+    db.close()
+    assert [(r.action, r.performed_by) for r in rows] == [
+        ("create", BOOKKEEPER_EMAIL), ("update", BOOKKEEPER_EMAIL), ("delete", BOOKKEEPER_EMAIL),
+    ]
+    assert all('"via": "api"' in r.details_json for r in rows)
+
+
+def test_a_bookkeeper_cannot_change_review_status_through_the_api(client):
+    """The web UI reserves status override for the owner; the API must not be a way around it."""
+    client.auto_login = False
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    invoice_id = client.post("/invoices", json=_NEW_INVOICE).json()["id"]
+    before = client.get(f"/invoices/{invoice_id}").json()["invoice_status"]
+    target = "approved" if before != "approved" else "rejected"
+
+    resp = client.put(f"/invoices/{invoice_id}", json={"invoice_status": target})
+
+    assert resp.status_code == 403
+    assert client.get(f"/invoices/{invoice_id}").json()["invoice_status"] == before
+    # ...but an ordinary edit is still fine, and re-sending the CURRENT status is not a change
+    assert client.put(f"/invoices/{invoice_id}", json={"payment_status": "paid"}).status_code == 200
+    assert client.put(f"/invoices/{invoice_id}", json={"invoice_status": before}).status_code == 200
+
+
+def test_an_owner_can_change_review_status_through_the_api_and_it_is_audited(client):
+    from app.models.models import AuditLog
+    client.auto_login = False
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    invoice_id = client.post("/invoices", json=_NEW_INVOICE).json()["id"]
+    before = client.get(f"/invoices/{invoice_id}").json()["invoice_status"]
+    target = "approved" if before != "approved" else "rejected"
+
+    assert client.put(f"/invoices/{invoice_id}", json={"invoice_status": target}).status_code == 200
+
+    db = client.session_factory()
+    row = db.query(AuditLog).filter(AuditLog.action == "status_override", AuditLog.entity_id == invoice_id).one()
+    db.close()
+    assert f'"to": "{target}"' in row.details_json
+
+
+def test_the_api_does_not_reveal_other_organizations_records(client):
+    """Same 404 for 'missing' and 'someone else's' so ids cannot be probed."""
+    from app.models.models import Customer, Invoice, Organization, Vendor
+    from datetime import date
+    from decimal import Decimal
+    db = client.session_factory()
+    db.add(Organization(id=2, name="Other Org"))
+    db.add(Vendor(id=50, organization_id=2, name="Theirs", email="t@x.example"))
+    db.add(Customer(id=50, organization_id=2, name="Theirs", email="t@x.example"))
+    db.add(Invoice(
+        id=500, organization_id=2, direction="incoming", invoice_number="THEIRS-1", vendor_id=50,
+        invoice_date=date(2026, 1, 1), due_date=date(2026, 1, 31), subtotal=Decimal("5"), tax=Decimal("0"),
+        discount=Decimal("0"), total=Decimal("5"), currency="USD",
+    ))
+    db.commit()
+    db.close()
+
+    assert client.get("/invoices/500").status_code == 404
+    assert client.put("/invoices/500", json={"payment_status": "paid"}).status_code == 404
+    assert client.delete("/invoices/500").status_code == 404
+    assert client.get("/customers/50").status_code == 404
+    assert client.get("/vendors/50").status_code == 404
+    assert "THEIRS-1" not in client.get("/invoices").text
+    assert all(c["id"] != 50 for c in client.get("/customers").json())
+    db = client.session_factory()
+    assert db.get(Invoice, 500) is not None          # the delete did nothing
+    db.close()
+
+
+def test_creating_a_customer_or_vendor_through_the_api_is_audited(client):
+    from app.models.models import AuditLog
+    c = client.post("/customers", json={"name": "API Cust", "email": "c@x.example"}).json()
+    v = client.post("/vendors", json={"name": "API Vend", "email": "v@x.example"}).json()
+    db = client.session_factory()
+    actions = {(r.entity_type, r.entity_id, r.action, r.performed_by) for r in db.query(AuditLog).all()}
+    db.close()
+    assert ("customer", c["id"], "create", OWNER_EMAIL) in actions
+    assert ("vendor", v["id"], "create", OWNER_EMAIL) in actions
+
+
+def test_the_public_pay_page_and_webhook_still_need_no_login(client):
+    """Only the JSON API was gated. The customer-facing pay page and Stripe's webhook are public by design."""
+    client.auto_login = False
+    assert client.get("/pay/no-such-token").status_code == 404           # reachable (and not a 401)
+    assert client.post("/stripe/webhook", content=b"{}").status_code == 400   # rejected for its signature, not for a login
 
 
 def _seed_customer(client) -> int:

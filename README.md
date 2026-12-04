@@ -97,7 +97,7 @@ app/
 ├── models/                     SQLAlchemy ORM models
 ├── schemas/                     Pydantic request/response + LLM structured-output schemas
 ├── database/                     engine/session setup
-├── api/                            JSON API routers (no auth - see Security)
+├── api/                            JSON API routers (login required - see Security)
 ├── web/                             server-rendered HTML routes (auth-gated)
 ├── templates/                        Jinja2 templates
 ├── security/                          auth (password hashing + signed sessions), RBAC deps
@@ -305,7 +305,7 @@ Real numbers from `python scripts/evaluate_agents.py`, run against the actual lo
 - Upload validation: file type (PDF-only) and size (`MAX_UPLOAD_SIZE_MB`, default 10MB) enforced before any processing; uploaded files are saved under a generated filename (never the client-supplied name), which closes off path traversal entirely rather than trying to sanitize it
 - Audit trail: every human-initiated create/update/delete/approve/reject action is recorded in `AuditLog`
 
-**Documented limitation:** the JSON API (`app/api/*`) has no authentication of its own — only the web UI is gated. Tested explicitly (`test_json_api_is_not_gated_by_login`) so this stays visible rather than silently drifting. A real deployment would need API-key or OAuth2 authentication added to those routes.
+**JSON API access:** every route in `app/api/*` requires a login - the same session cookie as the web UI (sign in at `/web/login`). An unauthenticated call gets a JSON `401`. Changing an invoice's *review* status through the API is owner-only (as the web UI's status override already was), records are scoped to the signed-in user's organization (another organization's id returns `404`), and every API create/update/delete is written to the audit log with who did it. Public by design: `/health`, the customer pay page `/pay/<token>`, and Stripe's signature-verified webhook. Not yet provided: API keys or OAuth2 for non-browser clients - an API client today must log in and keep the session cookie. Before this was fixed (2026-09-06 QA audit), anonymous requests could list every invoice, including the public pay tokens, and change payment status.
 
 ## Troubleshooting
 
@@ -325,7 +325,7 @@ Real numbers from `python scripts/evaluate_agents.py`, run against the actual lo
 - No OCR (no Tesseract/EasyOCR dependency, still a deliberate simplification) — but scanned PDFs and photographed/screenshotted invoices (JPG/PNG) are supported via a vision-capable LLM fallback when PyMuPDF finds no text layer (`OLLAMA_VISION_MODEL` / `GROQ_VISION_MODEL`). Less reliable than text extraction; the UI flags it as such and there's no further fallback if the vision model itself is unavailable.
 - Docker path is written but not build-verified locally (no Docker on the development machine) — flagged explicitly above, not silently assumed to work.
 - Single-organization only; multi-tenant support would need `organization_id` scoping added to a few tables (e.g. `ApprovalRequest`) that currently assume one org.
-- JSON API has no authentication (web UI does) — see Security.
+- The JSON API requires a login (session cookie) but has no API-key or OAuth2 option for non-browser clients — see Security.
 - `datetime.utcnow()` deprecation was fixed project-wide (`app/utils/time.py`); two cosmetic library-level warnings remain (FastAPI's `on_event`, Starlette's `TemplateResponse` argument order) — functional on current versions, left as-is to avoid unnecessary framework-API churn.
 
 ## Future Work
