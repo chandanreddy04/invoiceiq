@@ -278,13 +278,15 @@ def _content_words(text: str) -> set:
 
 def gate_proposal(
     base: Resolution, action: Action, seen: set, memo_raw: str, observation_text: str,
-    invoice_words: Callable[[str], set],
+    invoice_words: Callable[[str], set], require_record_link: bool = True,
 ) -> GateResult:
     """Decides whether the model's "propose" may become a proposal. No model
     and no database of its own (invoice_words is passed in) - so every rule
     is testable. invoice_words(number) = the content words of that invoice's
     number and line items (party names are left out: the scripted scoring
-    already counted them)."""
+    already counted them). require_record_link=False drops the relevance
+    rule - used ONLY by the step-4 evaluation to measure what that rule
+    costs and buys; production always runs with it on."""
     ctx = base.ctx
     # Hard evidence the scripted checks already found beats any argument.
     for c in base.candidates:
@@ -338,7 +340,7 @@ def gate_proposal(
     # Words that belong to the chosen invoices but not to any rival reading.
     distinguishing = chosen_words - rival_words
     linked = any(_content_words(q) & distinguishing for q in action.evidence_quotes)
-    if not linked:
+    if require_record_link and not linked:
         return GateResult(False, (
             "no quote ties the memo to the chosen invoice's own number or line items in words that set it apart from the other readings. "
             "Quote words that appear in the chosen invoice's record and not in the rivals', or escalate."
@@ -351,6 +353,7 @@ def gate_proposal(
 def resolve_with_agent(
     db: Session, org_id: int, txn: BankTransaction, decider: Decider | None = None,
     max_steps: int | None = None, max_seconds: float | None = None, clock: Callable[[], float] = time.monotonic,
+    require_record_link: bool = True,
 ) -> AgentResult:
     base = resolver.resolve_transaction(db, org_id, txn)
     if base.status == "proposal":
@@ -400,7 +403,8 @@ def resolve_with_agent(
 
         if action.action == "propose":
             obs_text = "\n".join(o.text for o in case.observations)
-            gate = gate_proposal(base, action, seen, memo_raw=run.ctx.memo.raw, observation_text=obs_text, invoice_words=run.invoice_words)
+            gate = gate_proposal(base, action, seen, memo_raw=run.ctx.memo.raw, observation_text=obs_text,
+                                  invoice_words=run.invoice_words, require_record_link=require_record_link)
             if gate.ok:
                 trace.append(TurnRecord(step, "propose", _clean(action.thought, 200)))
                 return finish("model", "model_proposal", _accepted(base, gate.candidate, action), action.thought, action.hypothesis or "")

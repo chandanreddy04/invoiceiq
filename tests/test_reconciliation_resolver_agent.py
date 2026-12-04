@@ -165,6 +165,14 @@ class TestProposalGate:
         )
         assert result.trace[0].kind == "rejected" and "set it apart" in result.trace[0].summary
 
+    def test_the_relevance_rule_can_be_switched_off_for_measurement_only(self, ledger):
+        txn = tie(ledger, memo="ACME CORPORATION wedding cake")
+        action = propose(PAIR, ["wedding cake"])
+        strict = resolve_with_agent(ledger.db, ledger.org.id, txn, Scripted(action, escalate("x")))
+        relaxed = resolve_with_agent(ledger.db, ledger.org.id, txn, Scripted(action), require_record_link=False)
+        assert strict.resolution.status == "needs_review"
+        assert relaxed.stop_reason == "model_proposal"      # the other safety rules still apply to it (see the tests above)
+
     def test_quoting_only_the_party_name_is_not_enough(self, ledger):
         txn = tie(ledger)
         result = resolve_with_agent(ledger.db, ledger.org.id, txn, Scripted(propose(PAIR, ["ACME CORPORATION"]), escalate("cannot tell")))
