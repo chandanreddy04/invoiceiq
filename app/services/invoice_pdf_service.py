@@ -27,7 +27,10 @@ from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, 
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_RIGHT
 
+from sqlalchemy.orm import object_session
+
 from app.models.models import CreditNote, Invoice
+from app.services import balance_service
 
 BUSINESS_NAME = "Maple Street Bakery Supply Co."
 
@@ -119,7 +122,20 @@ def generate_invoice_pdf(invoice: Invoice) -> bytes:
         totals_lines.append(money("Tax", invoice.tax))
     if invoice.discount:
         totals_lines.append(money("Discount", -invoice.discount))
-    totals_lines.append(money("Total Due", invoice.total, bold=True))
+    # An invoice that has been part-paid or credited must not print as if
+    # the full total were still due: show what was received and what is left.
+    session = object_session(invoice)
+    paid = balance_service.amount_paid(session, invoice.id) if session is not None and invoice.id else Decimal("0")
+    credited = balance_service.amount_credited(session, invoice.id) if session is not None and invoice.id else Decimal("0")
+    if paid or credited:
+        totals_lines.append(money("Invoice Total", invoice.total, bold=True))
+        if paid:
+            totals_lines.append(money("Paid", -paid))
+        if credited:
+            totals_lines.append(money("Credited", -credited))
+        totals_lines.append(money("Balance Due", max(Decimal(invoice.total) - paid - credited, Decimal("0")), bold=True))
+    else:
+        totals_lines.append(money("Total Due", invoice.total, bold=True))
     story.append(Paragraph("<br/>".join(totals_lines), right_style))
 
     doc.build(story)

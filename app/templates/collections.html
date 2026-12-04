@@ -25,13 +25,13 @@ function streamCollectionsNarration() {
 <h3>Recommended follow-up order</h3>
 {% if result.recommended %}
 <table>
-    <tr><th>Priority</th><th>Invoice #</th><th>Customer</th><th>Total</th><th>Due date</th><th></th></tr>
+    <tr><th>Priority</th><th>Invoice #</th><th>Customer</th><th>Owed</th><th>Due date</th><th></th></tr>
     {% for inv in result.recommended %}
     <tr>
         <td>{{ loop.index }}</td>
         <td><a href="/web/invoices/{{ inv.id }}">{{ inv.invoice_number }}</a></td>
         <td>{{ inv.customer.name if inv.customer else "-" }}</td>
-        <td>{{ inv.total }} {{ inv.currency }}</td>
+        <td>{{ inv.balance_due }} {{ inv.currency }}{% if inv.balance_due != inv.total %} <span class="confidence">(of {{ inv.total }})</span>{% endif %}</td>
         <td>{{ inv.due_date }}</td>
         <td><form method="post" action="/web/invoices/{{ inv.id }}/draft-reminder"><button type="submit" style="font-size:0.85em;">✉️ Draft reminder</button></form></td>
     </tr>
@@ -44,12 +44,12 @@ function streamCollectionsNarration() {
 {% if result.escalate %}
 <h3>⚠️ Escalate - contact personally, not just an automated reminder</h3>
 <table>
-    <tr><th>Invoice #</th><th>Customer</th><th>Total</th><th>Risk</th><th></th></tr>
+    <tr><th>Invoice #</th><th>Customer</th><th>Owed</th><th>Risk</th><th></th></tr>
     {% for inv in result.escalate %}
     <tr>
         <td><a href="/web/invoices/{{ inv.id }}">{{ inv.invoice_number }}</a></td>
         <td>{{ inv.customer.name if inv.customer else "-" }}</td>
-        <td>{{ inv.total }} {{ inv.currency }}</td>
+        <td>{{ inv.balance_due }} {{ inv.currency }}{% if inv.balance_due != inv.total %} <span class="confidence">(of {{ inv.total }})</span>{% endif %}</td>
         <td>{{ (inv.risk_score|float * 100)|round }}%</td>
         <td><form method="post" action="/web/invoices/{{ inv.id }}/draft-reminder"><button type="submit" style="font-size:0.85em;">✉️ Draft reminder</button></form></td>
     </tr>

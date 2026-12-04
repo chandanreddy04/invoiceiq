@@ -125,3 +125,125 @@ def test_verify_webhook_raises_when_secret_not_configured(monkeypatch):
     monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "")
     with pytest.raises(payment_service.PaymentServiceError, match="not configured"):
         payment_service.verify_and_parse_webhook(b"{}", "some-sig")
+
+
+
+# --- recording a paid Checkout session (record_checkout_payment) --------------
+
+from app.models.models import AuditLog, CreditNote, Payment, StripePayment
+
+
+@pytest.fixture
+def outgoing(db_session, org, customer):
+    inv = make_outgoing_invoice(organization_id=org.id, customer_id=customer.id)
+    db_session.add(inv)
+    db_session.commit()
+    return inv
+
+
+def session(invoice, **over):
+    base = {
+        "id": "cs_1", "payment_status": "paid", "amount_total": 10000, "currency": "usd",
+        "metadata": {"invoice_id": str(invoice.id), "amount_due": "100.00"},
+    }
+    base.update(over)
+    return base
+
+
+def test_full_payment_records_a_payment_row_and_marks_paid(db_session, outgoing):
+    assert payment_service.record_checkout_payment(db_session, session(outgoing)) == "recorded"
+    db_session.refresh(outgoing)
+    assert outgoing.payment_status == PaymentStatus.paid
+    pay = db_session.query(Payment).one()
+    assert (pay.amount, pay.method, pay.invoice_id) == (Decimal("100.00"), "stripe", outgoing.id)
+    assert db_session.query(StripePayment).one().payment_id == pay.id
+
+
+def test_a_payment_below_what_is_owed_is_partial(db_session, outgoing):
+    payment_service.record_checkout_payment(db_session, session(outgoing, amount_total=4000))
+    db_session.refresh(outgoing)
+    assert outgoing.payment_status == PaymentStatus.partially_paid
+
+
+def test_what_counts_as_owed_includes_earlier_payments_and_credits(db_session, outgoing):
+    db_session.add(Payment(invoice_id=outgoing.id, amount=Decimal("60.00"), paid_date=date.today(), status="completed"))
+    db_session.add(CreditNote(organization_id=outgoing.organization_id, invoice_id=outgoing.id, credit_note_number="CN-1",
+                              reason="t", amount=Decimal("10.00"), currency="USD", created_by="t"))
+    db_session.commit()
+    payment_service.record_checkout_payment(db_session, session(outgoing, amount_total=3000))   # exactly the 30.00 left
+    db_session.refresh(outgoing)
+    assert outgoing.payment_status == PaymentStatus.paid
+
+
+def test_an_unpaid_session_changes_nothing(db_session, outgoing):
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, payment_status="unpaid")) == "not_paid"
+    db_session.refresh(outgoing)
+    assert outgoing.payment_status == PaymentStatus.unpaid and db_session.query(Payment).count() == 0
+
+
+def test_the_same_session_twice_is_recorded_once(db_session, outgoing):
+    assert payment_service.record_checkout_payment(db_session, session(outgoing)) == "recorded"
+    assert payment_service.record_checkout_payment(db_session, session(outgoing)) == "duplicate"
+    assert db_session.query(Payment).count() == 1
+
+
+def test_a_payment_in_another_currency_is_not_recorded_but_is_flagged(db_session, outgoing):
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, currency="eur")) == "currency_mismatch"
+    assert db_session.query(Payment).count() == 0
+    assert db_session.query(AuditLog).filter(AuditLog.action == "stripe_payment_not_recorded").count() == 1
+
+
+def test_money_received_beyond_what_was_owed_is_recorded_and_flagged(db_session, outgoing):
+    """A second checkout, or a credit note issued mid-checkout: the money is real, so it is
+    recorded - and a person is told there is an excess to refund."""
+    payment_service.record_checkout_payment(db_session, session(outgoing, id="cs_a"))
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, id="cs_b")) == "recorded"
+    assert db_session.query(Payment).count() == 2
+    flag = db_session.query(AuditLog).filter(AuditLog.action == "stripe_overpayment").one()
+    assert '"excess": "100.00"' in flag.details_json
+
+
+def test_an_unknown_or_malformed_invoice_reference_is_ignored(db_session, outgoing):
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, metadata={})) == "no_invoice"
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, metadata={"invoice_id": "abc"})) == "no_invoice"
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, metadata={"invoice_id": "999999"})) == "no_invoice"
+    assert db_session.query(Payment).count() == 0
+
+
+def test_a_vendor_bill_can_never_be_paid_by_a_checkout_session(db_session, org, vendor):
+    bill = make_outgoing_invoice(organization_id=org.id, customer_id=None, vendor_id=vendor.id, direction=InvoiceDirection.incoming)
+    db_session.add(bill)
+    db_session.commit()
+    assert payment_service.record_checkout_payment(db_session, session(bill)) == "no_invoice"
+
+
+def test_zero_decimal_currencies_are_not_divided_by_100(db_session, org, customer):
+    inv = make_outgoing_invoice(organization_id=org.id, customer_id=customer.id, currency="JPY", total=Decimal("5000"), subtotal=Decimal("5000"))
+    db_session.add(inv)
+    db_session.commit()
+    payment_service.record_checkout_payment(db_session, session(inv, amount_total=5000, currency="jpy"))
+    assert db_session.query(Payment).one().amount == Decimal("5000")
+
+
+def test_checkout_amount_is_the_balance_still_owed(db_session, outgoing, monkeypatch):
+    monkeypatch.setattr(payment_service, "STRIPE_SECRET_KEY", "sk_test_fake")
+    db_session.add(Payment(invoice_id=outgoing.id, amount=Decimal("80.00"), paid_date=date.today(), status="completed"))
+    db_session.commit()
+    seen = {}
+
+    class FakeSession:
+        url = "https://checkout.stripe.com/x"
+    monkeypatch.setattr(stripe.checkout.Session, "create", staticmethod(lambda **kw: seen.update(kw) or FakeSession()))
+
+    payment_service.create_checkout_session(outgoing, "http://x/ok", "http://x/no")
+
+    assert seen["line_items"][0]["price_data"]["unit_amount"] == 2000
+    assert seen["metadata"]["amount_due"] == "20.00"
+
+
+def test_no_checkout_when_nothing_is_owed(db_session, outgoing, monkeypatch):
+    monkeypatch.setattr(payment_service, "STRIPE_SECRET_KEY", "sk_test_fake")
+    db_session.add(Payment(invoice_id=outgoing.id, amount=Decimal("100.00"), paid_date=date.today(), status="completed"))
+    db_session.commit()
+    with pytest.raises(payment_service.PaymentServiceError):
+        payment_service.create_checkout_session(outgoing, "http://x/ok", "http://x/no")

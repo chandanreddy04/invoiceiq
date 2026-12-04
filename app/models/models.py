@@ -453,6 +453,26 @@ class SuggestedAllocation(Base):
     invoice = relationship("Invoice")
 
 
+class StripePayment(Base):
+    """
+    One row per Stripe Checkout session already turned into a Payment.
+    Stripe retries webhooks (and can deliver an event twice), so "mark it
+    paid" must be safe to repeat: the unique session_id is what makes a
+    second delivery of the same session a no-op instead of a second
+    Payment. A separate table rather than a column on payments, because
+    this app creates tables with create_all() and has no migrations - a
+    new column on an existing table would never reach a deployed database.
+    """
+    __tablename__ = "stripe_payments"
+
+    id = Column(Integer, primary_key=True)
+    session_id = Column(String(255), nullable=False, unique=True)
+    invoice_id = Column(Integer, ForeignKey("invoices.id"), nullable=False)
+    payment_id = Column(Integer, ForeignKey("payments.id"), nullable=False)
+    amount = Column(Numeric(12, 2), nullable=False)
+    created_at = Column(DateTime, default=utcnow_naive)
+
+
 class ResolverCase(Base):
     """
     The Reconciliation Resolver's latest answer for one bank transaction:

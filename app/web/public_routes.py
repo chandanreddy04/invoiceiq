@@ -7,7 +7,8 @@ invoice_service.get_or_create_public_token()), never require_login.
 
 Nothing here ever trusts client input to decide an invoice is paid -
 only the signature-verified Stripe webhook does that (see
-payment_service.verify_and_parse_webhook()). The /success redirect page
+payment_service.verify_and_parse_webhook()), and even then only by
+recording the money actually received (payment_service.record_checkout_payment()). The /success redirect page
 is purely informational; a customer could navigate to it directly
 without paying anything and it would change nothing.
 """
@@ -22,7 +23,7 @@ from sqlalchemy.orm import Session
 from app.core.config import APP_BASE_URL
 from app.database.session import get_db
 from app.models.models import PaymentStatus
-from app.services import invoice_service, invoice_pdf_service, payment_service
+from app.services import balance_service, invoice_service, invoice_pdf_service, payment_service
 from app.tools import invoice_tools
 
 router = APIRouter(tags=["public"])
@@ -46,6 +47,9 @@ def public_view_invoice(token: str, request: Request, just_paid: bool = False, j
         raise HTTPException(status_code=404, detail="Invoice not found.")
     return templates.TemplateResponse("pay.html", {
         "request": request, "invoice": invoice, "business_name": invoice_pdf_service.BUSINESS_NAME,
+        "amount_paid": balance_service.amount_paid(db, invoice.id),
+        "amount_credited": balance_service.amount_credited(db, invoice.id),
+        "balance_due": balance_service.remaining_balance(db, invoice),
         "payments_enabled": payment_service.is_configured(),
         "just_paid": just_paid, "just_cancelled": just_cancelled,
     })
@@ -68,8 +72,8 @@ def public_start_checkout(token: str, request: Request, db: Session = Depends(ge
     invoice = invoice_service.get_invoice_by_public_token(db, token)
     if invoice is None:
         raise HTTPException(status_code=404, detail="Invoice not found.")
-    if invoice.payment_status == PaymentStatus.paid:
-        return RedirectResponse(f"/pay/{token}", status_code=303)
+    if invoice.payment_status == PaymentStatus.paid or balance_service.remaining_balance(db, invoice) <= 0:
+        return RedirectResponse(f"/pay/{token}", status_code=303)     # nothing owed - never start a charge
     if not payment_service.is_configured():
         raise HTTPException(status_code=400, detail="Online payment is not configured for this business.")
 
@@ -98,21 +102,12 @@ async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
         logger.warning("Rejected webhook request: %s", e)
         raise HTTPException(status_code=400, detail="Invalid webhook signature.")
 
-    if event["type"] == "checkout.session.completed":
-        # Stripe's SDK objects (StripeObject) support "in" and "[]" like
-        # a dict, but NOT .get() - it raises AttributeError rather than
-        # silently returning None, which is exactly why this doesn't use
-        # session.get("metadata", {}).get("invoice_id") (the obvious but
-        # wrong plain-dict idiom).
-        session = event["data"]["object"]
-        metadata = session["metadata"] if "metadata" in session else {}
-        invoice_id = metadata["invoice_id"] if "invoice_id" in metadata else None
-        if invoice_id:
-            invoice = invoice_service.get_invoice(db, int(invoice_id))
-            if invoice is not None and invoice.payment_status != PaymentStatus.paid:
-                invoice.payment_status = PaymentStatus.paid
-                db.commit()
-                session_id = session["id"] if "id" in session else "?"
-                logger.info("Invoice %s marked paid via Stripe webhook (session %s)", invoice_id, session_id)
+    # "completed" can fire before the money has arrived (a bank debit still
+    # clearing); async_payment_succeeded is the later event that carries it.
+    # record_checkout_payment() only records a session that is really paid,
+    # and is safe to call twice for the same session.
+    if event["type"] in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
+        outcome = payment_service.record_checkout_payment(db, event["data"]["object"])
+        logger.info("Stripe %s handled: %s", event["type"], outcome)
 
     return {"received": True}

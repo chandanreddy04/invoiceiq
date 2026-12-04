@@ -21,9 +21,9 @@ from decimal import Decimal
 from typing import Iterable
 
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
-from app.models.models import CreditNote, Invoice, Payment
+from app.models.models import CreditNote, Invoice, Payment, PaymentStatus
 
 ZERO = Decimal("0")
 
@@ -78,3 +78,42 @@ def remaining_balances(db: Session, invoices: Iterable[Invoice]) -> dict[int, De
 
 def remaining_balance(db: Session, invoice: Invoice) -> Decimal:
     return remaining_balances(db, [invoice])[invoice.id]
+
+
+# ---------------------------------------------------------------- display
+# Every surface that shows "how much is owed" (dashboard, collections,
+# payments, the public pay page, PDFs, reminders, Stripe) reads a balance
+# through the functions below. They all end in remaining_balances() above.
+
+def with_balance_due(db: Session, invoices: Iterable[Invoice]) -> list[Invoice]:
+    """Sets a plain, non-column attribute `balance_due` on each invoice (the
+    remaining balance, from one batch lookup) and returns them as a list.
+    Templates and agents then read inv.balance_due instead of inv.total.
+    The attribute is never saved - it only lives on the loaded object."""
+    invoices = list(invoices)
+    balances = remaining_balances(db, invoices)
+    for inv in invoices:
+        inv.balance_due = balances[inv.id]
+    return invoices
+
+
+def balance_due(invoice: Invoice) -> Decimal:
+    """What is still owed on one invoice: the value attached by
+    with_balance_due() if there is one, else computed now, else (an invoice
+    not in any session, e.g. built in memory) its total."""
+    attached = getattr(invoice, "balance_due", None)
+    if attached is not None:
+        return attached
+    session = object_session(invoice)
+    if session is None or invoice.id is None:
+        return Decimal(invoice.total)
+    return remaining_balance(session, invoice)
+
+
+def open_invoices(db: Session, invoices: Iterable[Invoice]) -> list[Invoice]:
+    """The invoices that genuinely still owe money: not labelled paid AND
+    a positive remaining balance (one that was fully credited, or paid by
+    recorded payments whose label was never flipped, owes nothing). Each
+    returned invoice carries balance_due."""
+    unpaid = [inv for inv in invoices if inv.payment_status != PaymentStatus.paid]
+    return [inv for inv in with_balance_due(db, unpaid) if inv.balance_due > ZERO]

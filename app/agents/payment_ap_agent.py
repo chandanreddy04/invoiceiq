@@ -26,6 +26,7 @@ from decimal import Decimal
 from sqlalchemy.orm import Session
 
 from app.models.models import Invoice, InvoiceDirection, PaymentStatus
+from app.services import balance_service
 from app.services.llm_client import LLMUnavailableError, chat
 
 logger = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ def rank_unpaid_invoices(db: Session, org_id: int) -> tuple[list, list]:
     "regenerate live" streaming endpoint can recompute the exact same
     (score, Invoice) ranking without duplicating this query, then narrate
     it separately from the LLM's fixed-text explanation."""
-    unpaid = (
+    candidates = (
         db.query(Invoice)
         .filter(
             Invoice.organization_id == org_id,
@@ -60,6 +61,9 @@ def rank_unpaid_invoices(db: Session, org_id: int) -> tuple[list, list]:
         )
         .all()
     )
+    # Only bills that still owe something (a fully credited one is not
+    # worth paying), each carrying balance_due for display.
+    unpaid = balance_service.open_invoices(db, candidates)
 
     ranked, held = [], []
     for inv in unpaid:
@@ -79,8 +83,8 @@ def prioritize_payments(db: Session, org_id: int) -> dict:
 
 
 def _narration_prompt(ranked: list, held: list) -> str:
-    summary_lines = [f"{inv.invoice_number} (${inv.total}, due {inv.due_date})" for _, inv in ranked[:5]]
-    held_lines = [f"{inv.invoice_number} (${inv.total}, risk {float(inv.risk_score):.0%})" for _, inv in held]
+    summary_lines = [f"{inv.invoice_number} (${inv.balance_due} still owed, due {inv.due_date})" for _, inv in ranked[:5]]
+    held_lines = [f"{inv.invoice_number} (${inv.balance_due} still owed, risk {float(inv.risk_score):.0%})" for _, inv in held]
     return (
         "Write one short paragraph recommending a payment order for a small business "
         f"owner. Pay these in this order (most urgent first): {', '.join(summary_lines) or 'none'}. "
@@ -99,7 +103,7 @@ def _explain(ranked: list, held: list) -> str:
     except LLMUnavailableError as e:
         logger.warning("Payment explanation LLM call failed, using plain summary: %s", e)
         for _, inv in ranked:
-            lines.append(f"Pay {inv.invoice_number} (${inv.total}, due {inv.due_date}).")
+            lines.append(f"Pay {inv.invoice_number} (${inv.balance_due} still owed, due {inv.due_date}).")
         for _, inv in held:
             lines.append(f"HOLD {inv.invoice_number} - flagged {float(inv.risk_score):.0%} risk, needs review first.")
         return " ".join(lines) if lines else "No unpaid vendor invoices right now."

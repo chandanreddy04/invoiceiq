@@ -993,18 +993,22 @@ def test_stripe_webhook_marks_invoice_paid_on_valid_signed_event(client, monkeyp
 
     payload = json.dumps({
         "id": "evt_1", "type": "checkout.session.completed",
-        "data": {"object": {"id": "cs_1", "metadata": {"invoice_id": str(invoice_id)}}},
+        "data": {"object": {
+            "id": "cs_1", "payment_status": "paid", "amount_total": 50000, "currency": "usd",
+            "metadata": {"invoice_id": str(invoice_id)},
+        }},
     })
     sig = stripe_sdk.WebhookSignature.generate_signature_header(payload, "whsec_test_secret")
 
     resp = client.post("/stripe/webhook", content=payload, headers={"stripe-signature": sig})
     assert resp.status_code == 200
 
-    from app.models.models import Invoice
+    from app.models.models import Invoice, Payment
     db = client.session_factory()
     try:
         inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
         assert inv.payment_status.value == "paid"
+        assert [(p.amount, p.method) for p in db.query(Payment).filter(Payment.invoice_id == invoice_id)] == [(500, "stripe")]
     finally:
         db.close()
 
@@ -1581,3 +1585,160 @@ def test_the_notice_comes_from_a_fixed_code_never_from_the_url(client):
 def test_accepting_a_resolution_requires_login(client):
     resp = client.post("/web/reconciliation/1/accept-resolution", follow_redirects=False)
     assert resp.status_code in (302, 303, 307) and "login" in resp.headers["location"]
+
+
+
+# --- Money surfaces use the balance still owed (not the original total) ------
+
+def _pay_down(client, invoice_id, paid=None, credited=None):
+    from datetime import date
+    from decimal import Decimal
+    from app.models.models import CreditNote, Payment
+    db = client.session_factory()
+    if paid:
+        db.add(Payment(invoice_id=invoice_id, amount=Decimal(paid), paid_date=date(2026, 2, 1), method="bank_transfer", status="completed"))
+    if credited:
+        db.add(CreditNote(organization_id=1, invoice_id=invoice_id, credit_note_number="CN-T", reason="t",
+                          amount=Decimal(credited), currency="USD", created_by="t@example.com"))
+    db.commit()
+    db.close()
+
+
+def _signed(client_payload: dict, secret="whsec_test_secret") -> tuple[str, dict]:
+    import json
+    import stripe as stripe_sdk
+    payload = json.dumps(client_payload)
+    return payload, {"stripe-signature": stripe_sdk.WebhookSignature.generate_signature_header(payload, secret)}
+
+
+def _session_event(invoice_id, session_id="cs_x", amount_total=50000, payment_status="paid", currency="usd", event_type="checkout.session.completed", extra_meta=None):
+    return {
+        "id": "evt_" + session_id, "type": event_type,
+        "data": {"object": {
+            "id": session_id, "payment_status": payment_status, "amount_total": amount_total, "currency": currency,
+            "metadata": {"invoice_id": str(invoice_id), **(extra_meta or {})},
+        }},
+    }
+
+
+def test_public_pay_page_shows_the_balance_after_a_payment_and_a_credit(client):
+    invoice_id, token = _create_outgoing_invoice_get_token(client)
+    _pay_down(client, invoice_id, paid="300.00", credited="50.00")
+    html = client.get(f"/pay/{token}").text
+    assert "Balance due: 150.00 USD" in html
+    assert "Paid so far: -300.00" in html and "Credited: -50.00" in html
+
+
+def test_checkout_charges_the_remaining_balance_not_the_original_total(client, monkeypatch):
+    import stripe
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_SECRET_KEY", "sk_test_fake")
+    seen = {}
+
+    class FakeSession:
+        url = "https://checkout.stripe.com/fake"
+
+    def fake_create(**kwargs):
+        seen.update(kwargs)
+        return FakeSession()
+    monkeypatch.setattr(stripe.checkout.Session, "create", staticmethod(fake_create))
+
+    invoice_id, token = _create_outgoing_invoice_get_token(client)       # 500.00
+    _pay_down(client, invoice_id, paid="400.00")
+    resp = client.post(f"/pay/{token}/checkout", follow_redirects=False)
+
+    assert resp.status_code == 303
+    assert seen["line_items"][0]["price_data"]["unit_amount"] == 10000     # 100.00, not 50000
+    assert seen["metadata"]["amount_due"] == "100.00"
+
+
+def test_checkout_is_never_started_when_nothing_is_owed(client, monkeypatch):
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_SECRET_KEY", "sk_test_fake")
+    called = []
+    monkeypatch.setattr(payment_service, "create_checkout_session", lambda *a, **k: called.append(1) or "https://x")
+
+    invoice_id, token = _create_outgoing_invoice_get_token(client)
+    _pay_down(client, invoice_id, credited="500.00")                      # fully credited, label still unpaid
+    resp = client.post(f"/pay/{token}/checkout", follow_redirects=False)
+
+    assert resp.status_code == 303 and called == []
+    assert "Nothing is owed" in client.get(f"/pay/{token}").text
+
+
+def test_webhook_for_a_part_payment_leaves_the_invoice_partially_paid(client, monkeypatch):
+    from app.models.models import Invoice, Payment
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client)
+    payload, headers = _signed(_session_event(invoice_id, amount_total=20000))
+
+    assert client.post("/stripe/webhook", content=payload, headers=headers).status_code == 200
+
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "partially_paid"
+    assert [p.amount for p in db.query(Payment).filter(Payment.invoice_id == invoice_id)] == [200]
+    db.close()
+
+
+def test_webhook_ignores_a_session_that_is_not_paid_yet(client, monkeypatch):
+    """The audit's synthetic case: payment_status=unpaid used to mark the invoice paid."""
+    from app.models.models import Invoice, Payment
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client)
+    payload, headers = _signed(_session_event(invoice_id, payment_status="unpaid"))
+
+    assert client.post("/stripe/webhook", content=payload, headers=headers).status_code == 200
+
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "unpaid" and db.query(Payment).count() == 0
+    db.close()
+
+
+def test_webhook_one_cent_does_not_pay_the_invoice_in_full(client, monkeypatch):
+    from app.models.models import Invoice
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client)
+    payload, headers = _signed(_session_event(invoice_id, amount_total=1))
+
+    client.post("/stripe/webhook", content=payload, headers=headers)
+
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "partially_paid"
+    db.close()
+
+
+def test_a_redelivered_webhook_does_not_record_the_payment_twice(client, monkeypatch):
+    from app.models.models import Payment
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client)
+    payload, headers = _signed(_session_event(invoice_id, session_id="cs_same"))
+
+    for _ in range(3):
+        assert client.post("/stripe/webhook", content=payload, headers=headers).status_code == 200
+
+    db = client.session_factory()
+    assert db.query(Payment).count() == 1
+    db.close()
+
+
+def test_an_async_payment_succeeded_event_records_the_money(client, monkeypatch):
+    from app.models.models import Invoice
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client)
+
+    pending, h1 = _signed(_session_event(invoice_id, session_id="cs_ach", payment_status="unpaid"))
+    done, h2 = _signed(_session_event(invoice_id, session_id="cs_ach", event_type="checkout.session.async_payment_succeeded"))
+    client.post("/stripe/webhook", content=pending, headers=h1)
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "unpaid"
+    db.close()
+    client.post("/stripe/webhook", content=done, headers=h2)
+
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "paid"
+    db.close()
