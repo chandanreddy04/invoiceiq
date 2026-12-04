@@ -15,7 +15,7 @@ from app.services import reconciliation_resolver as resolver
 from app.services.reconciliation_resolver import AllocationLine, Hypothesis
 from app.tools import reconciliation_tools as tools
 from scripts.evaluate_resolver import grade_resolver, run_scenario, run_stress
-from scripts.resolver_scenarios import SCENARIOS, Ledger, fresh_session
+from scripts.resolver_scenarios import SCENARIOS, SEMANTIC_SCENARIOS, Ledger, fresh_session
 
 
 def D(x) -> Decimal:
@@ -342,3 +342,11 @@ def test_stress_the_resolver_is_read_only_and_rarely_confidently_wrong():
     confident_misses = [c for c in cases if c.resolver == "wrong_confident"]
     assert len(confident_misses) / len(cases) <= 0.03, [(c.seed, c.kind, c.memo_style) for c in confident_misses]
     assert any(c.resolver == "right" for c in cases)
+
+
+@pytest.mark.parametrize("scenario", SEMANTIC_SCENARIOS, ids=lambda s: s.name)
+def test_semantic_scenarios_are_left_for_review_by_plain_code(scenario):
+    """These exist to test the model: plain code must NOT settle them, and must not write."""
+    row = run_scenario(scenario)
+    assert row.resolution.status == "needs_review"
+    assert not row.wrote_anything

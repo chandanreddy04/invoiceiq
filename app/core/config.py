@@ -140,3 +140,9 @@ def ensure_runtime_directories() -> None:
     once at application startup."""
     for directory in (DATA_DIR, UPLOAD_DIR, LOG_DIR):
         directory.mkdir(parents=True, exist_ok=True)
+
+# Reconciliation resolver agent (step 3): hard budgets for the model-driven
+# loop. The loop stops at whichever limit is hit first and escalates to a
+# person - a budget is a stop rule, never something the model can extend.
+RESOLVER_AGENT_MAX_STEPS = int(os.getenv("RESOLVER_AGENT_MAX_STEPS", "6"))
+RESOLVER_AGENT_MAX_SECONDS = float(os.getenv("RESOLVER_AGENT_MAX_SECONDS", "90"))

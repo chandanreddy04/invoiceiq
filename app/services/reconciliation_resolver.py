@@ -142,6 +142,8 @@ class Resolution:
     alternatives: list[Candidate]
     reason: str
     steps: list[Step]
+    candidates: list[Candidate] = field(default_factory=list)   # every candidate, ranked (best first)
+    ctx: "_Ctx | None" = None                                   # what the lookups returned, for the agent loop
 
 
 @dataclass
@@ -494,7 +496,7 @@ def resolve_transaction(db: Session, org_id: int, txn: BankTransaction) -> Resol
         else:
             status, reason = "proposal", f"Apply: {_describe(best)} (score {best.score:.2f})."
 
-    return Resolution(txn.id, status, best, others[:3], reason, steps)
+    return Resolution(txn.id, status, best, others[:3], reason, steps, candidates=ranked, ctx=ctx)
 
 
 def resolve_unmatched(db: Session, org_id: int) -> list[Resolution]:

@@ -156,6 +156,45 @@ def find_invoices_mentioned(db: Session, org_id: int, direction: InvoiceDirectio
     return out
 
 
+@dataclass(frozen=True)
+class InvoiceDetails:
+    id: int
+    number: str
+    party_name: str | None
+    total: Decimal
+    remaining: Decimal
+    invoice_date: date
+    due_date: date
+    status: str
+    blocked: bool
+    items: tuple[str, ...]                          # line-item descriptions - UNTRUSTED text from an uploaded invoice
+    payments: tuple[tuple[Decimal, date], ...]
+
+
+def get_invoice_details(db: Session, org_id: int, direction: InvoiceDirection, invoice_number: str) -> InvoiceDetails | None:
+    """One invoice's line items and payment history - the extra context a
+    memo like "flour delivery for March" can be compared against."""
+    wanted = (invoice_number or "").strip().lower()
+    if not wanted:
+        return None
+    inv = next(
+        (i for i in db.query(Invoice).filter(Invoice.organization_id == org_id, Invoice.direction == direction).all()
+         if i.invoice_number.strip().lower() == wanted),
+        None,
+    )
+    if inv is None:
+        return None
+    party = inv.vendor if inv.vendor_id is not None else inv.customer
+    return InvoiceDetails(
+        id=inv.id, number=inv.invoice_number, party_name=party.name if party is not None else None,
+        total=inv.total, remaining=balance_service.remaining_balance(db, inv),
+        invoice_date=inv.invoice_date, due_date=inv.due_date, status=inv.invoice_status.value,
+        blocked=inv.invoice_status in REVIEW_BLOCKED_STATUSES,
+        items=tuple(i.description for i in inv.items),
+        payments=tuple((p.amount, p.paid_date) for p in inv.payments),
+    )
+
+
 # ------------------------------------------------------------------ parties
 @dataclass(frozen=True)
 class PartyMatch:
