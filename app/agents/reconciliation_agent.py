@@ -7,18 +7,23 @@ LLM's only job is to narrate what deterministic code already decided.
                         bank/ledger export (date, description, signed
                         amount - see web_reconciliation_upload).
   CONTEXT LAYER        -> _candidate_invoices(): every open (not yet
-                        paid) invoice on the correct side of the ledger.
-                        A negative bank amount can only settle an
-                        incoming/vendor bill; a positive one can only
-                        settle an outgoing/customer invoice. Currency
-                        must also match. Never compares across
-                        direction - a vendor bill and a customer invoice
-                        sharing a coincidental total must never cross-match.
+                        paid) invoice on the correct side of the ledger
+                        whose REMAINING balance (balance_service - what
+                        was billed, less payments and credit notes)
+                        equals the transaction. A negative bank amount
+                        can only settle an incoming/vendor bill; a
+                        positive one can only settle an outgoing/customer
+                        invoice. Currency must also match. Never compares
+                        across direction - a vendor bill and a customer
+                        invoice sharing a coincidental total must never
+                        cross-match.
   REASONING LAYER      -> score_match() + find_best_match(): 100%
                         deterministic. "exact" needs an equal amount AND
                         a transaction date within MATCH_WINDOW_DAYS of
-                        the invoice's due date. "likely" covers an equal
-                        amount outside that window. Multiple exact
+                        the invoice's due date AND an invoice that is not
+                        rejected or awaiting owner review. "likely"
+                        covers an equal amount outside that window, or
+                        any invoice in a blocked status. Multiple exact
                         candidates is "ambiguous", not a pick - this
                         agent never guesses when more than one invoice
                         could be it.
@@ -60,7 +65,10 @@ import logging
 
 from sqlalchemy.orm import Session
 
-from app.models.models import BankTransaction, Invoice, InvoiceDirection, PaymentStatus, Payment
+from app.models.models import (
+    BankTransaction, Invoice, InvoiceDirection, InvoiceStatus, PaymentStatus, Payment,
+)
+from app.services import balance_service
 from app.services.llm_client import LLMUnavailableError, chat
 
 logger = logging.getLogger(__name__)
@@ -69,6 +77,15 @@ logger = logging.getLogger(__name__)
 # date - 45 days covers slow payers without being so wide it starts
 # swallowing up genuinely unrelated invoices of the same amount.
 MATCH_WINDOW_DAYS = 45
+
+# An invoice a human rejected, or one the Fraud/Risk Agent flagged and is
+# still waiting on an owner's decision, must never be quietly marked paid
+# by an automatic match - doing so would bury exactly the control failure
+# those states exist to surface. Such an invoice can still be SUGGESTED
+# (a person can confirm it knowingly), it just can never reach "exact".
+# Found by the 2026-09-06 QA audit: a 95%-risk, rejected invoice was
+# auto-recorded as paid by an equal-amount bank debit.
+REVIEW_BLOCKED_STATUSES = (InvoiceStatus.rejected, InvoiceStatus.pending_review)
 
 
 def _party_name(invoice: Invoice) -> str | None:
@@ -80,26 +97,37 @@ def _party_name(invoice: Invoice) -> str | None:
 
 
 def _candidate_invoices(db: Session, org_id: int, txn: BankTransaction) -> list[Invoice]:
+    """Open invoices on the correct side, in the right currency, whose
+    REMAINING balance - not original total - equals the transaction.
+    Matching on the original total meant the final instalment on a part-
+    paid invoice (say 20 left of 100) could never match anything. The
+    SQL filter on total >= amount only prunes: remaining can never
+    exceed total, so nothing that could match is dropped by it."""
     direction = InvoiceDirection.incoming if txn.amount < 0 else InvoiceDirection.outgoing
-    return (
+    amount = abs(txn.amount)
+    open_invoices = (
         db.query(Invoice)
         .filter(
             Invoice.organization_id == org_id,
             Invoice.direction == direction,
             Invoice.payment_status != PaymentStatus.paid,
             Invoice.currency == txn.currency,
-            Invoice.total == abs(txn.amount),
+            Invoice.total >= amount,
         )
         .all()
     )
+    remaining = balance_service.remaining_balances(db, open_invoices)
+    return [inv for inv in open_invoices if remaining[inv.id] == amount]
 
 
 def score_match(txn: BankTransaction, invoice: Invoice) -> str:
     """Pure, deterministic, and the only function here that decides
-    match quality - always called with an invoice whose amount already
-    equals the transaction's (see _candidate_invoices()), so this is
-    purely a question of how well the date and description corroborate
-    it."""
+    match quality - always called with an invoice whose remaining balance
+    already equals the transaction's (see _candidate_invoices()), so this
+    is purely a question of how well the date corroborates it, plus a
+    hard cap: an invoice in REVIEW_BLOCKED_STATUSES is never "exact"."""
+    if invoice.invoice_status in REVIEW_BLOCKED_STATUSES:
+        return "likely"
     days_from_due = abs((txn.transaction_date - invoice.due_date).days)
     if days_from_due <= MATCH_WINDOW_DAYS:
         return "exact"
@@ -131,12 +159,15 @@ def _record_payment(db: Session, invoice: Invoice, txn: BankTransaction) -> Paym
     """The one place this agent writes money-movement to the database.
     Reused as-is by cash_application_agent.apply_allocation() for the
     single-invoice case, and its own logic for the multi-invoice split."""
+    # Status comes from what is actually still owed, read BEFORE this
+    # payment is added (the session may not autoflush), not assumed.
+    still_owed = balance_service.remaining_balance(db, invoice)
     payment = Payment(
         invoice_id=invoice.id, amount=abs(txn.amount), paid_date=txn.transaction_date,
         method="bank_transfer", status="completed", bank_transaction_id=txn.id,
     )
     db.add(payment)
-    invoice.payment_status = PaymentStatus.paid
+    invoice.payment_status = PaymentStatus.paid if abs(txn.amount) >= still_owed else PaymentStatus.partially_paid
     return payment
 
 

@@ -34,7 +34,7 @@ from app.models.models import (
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
-from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service
+from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services.validation_service import InvoiceValidationError
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
@@ -958,25 +958,20 @@ def web_reconciliation(request: Request, db: Session = Depends(get_db), current_
 async def web_reconciliation_upload(file: UploadFile = File(...), db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     """CSV columns: date (YYYY-MM-DD), description, amount (signed -
     negative = money out/settles a vendor bill, positive = money
-    in/settles a customer invoice). Malformed rows are skipped rather
-    than failing the whole import, same "degrade, don't block" pattern
-    as the PDF-upload regex fallback elsewhere in this app."""
+    in/settles a customer invoice), and an optional currency (default
+    USD). Malformed rows are skipped rather than failing the whole
+    import, and rows already imported are not duplicated - see
+    bank_import_service for the rules."""
     content = (await file.read()).decode("utf-8-sig")
-    reader = csv.DictReader(io.StringIO(content))
-    created = 0
-    for row in reader:
-        try:
-            db.add(BankTransaction(
-                organization_id=DEFAULT_ORG_ID,
-                transaction_date=date.fromisoformat((row.get("date") or "").strip()),
-                description=(row.get("description") or "").strip() or "(no description)",
-                amount=Decimal((row.get("amount") or "").strip()),
-            ))
-            created += 1
-        except (KeyError, ValueError, InvalidOperation):
-            continue
-    db.commit()
-    _audit(db, "bank_transaction", 0, "upload", current_user.email, {"rows_created": created})
+    result = bank_import_service.import_bank_csv(db, DEFAULT_ORG_ID, content)
+    _audit(
+        db, "bank_transaction", 0, "upload", current_user.email,
+        {
+            "rows_created": result.created,
+            "rows_skipped_duplicate": result.skipped_duplicate,
+            "rows_skipped_invalid": result.skipped_invalid,
+        },
+    )
     orchestrator.run_reconciliation_scan(db, DEFAULT_ORG_ID)
     return RedirectResponse("/web/reconciliation", status_code=303)
 
@@ -1020,9 +1015,13 @@ def web_reconciliation_apply_allocation(txn_id: int, db: Session = Depends(get_d
     txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
     if txn is not None and txn.status == "unmatched" and txn.allocations:
         invoice_ids = [a.invoice_id for a in txn.allocations]
-        cash_application_agent.apply_allocation(db, txn)
+        applied = cash_application_agent.apply_allocation(db, txn)
         db.commit()
-        _audit(db, "bank_transaction", txn_id, "apply_allocation", current_user.email, {"invoice_ids": invoice_ids})
+        _audit(
+            db, "bank_transaction", txn_id,
+            "apply_allocation" if applied else "apply_allocation_stale",
+            current_user.email, {"invoice_ids": invoice_ids},
+        )
     return RedirectResponse("/web/reconciliation", status_code=303)
 
 

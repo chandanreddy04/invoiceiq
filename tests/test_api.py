@@ -1479,3 +1479,26 @@ def test_reconciliation_unmatched_transaction_can_be_ignored(client):
     db = client.session_factory()
     assert db.get(BankTransaction, txn_id).status == "ignored"
     db.close()
+
+
+def test_reconciliation_upload_reading_currency_and_ignoring_a_repeat_upload(client):
+    """Route-level proof of the two import fixes: a currency column is
+    honoured, and uploading the same statement twice does not create every
+    row a second time (the unit rules live in test_bank_import_service.py)."""
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    csv_content = "date,description,amount,currency\n2026-03-01,Repeat-upload check,-77.00,EUR\n"
+
+    for _ in range(2):
+        resp = client.post(
+            "/web/reconciliation/upload",
+            files={"file": ("bank.csv", csv_content, "text/csv")},
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+
+    from app.models.models import BankTransaction
+    db = client.session_factory()
+    matching = db.query(BankTransaction).filter(BankTransaction.description == "Repeat-upload check").all()
+    db.close()
+    assert len(matching) == 1
+    assert matching[0].currency == "EUR"
