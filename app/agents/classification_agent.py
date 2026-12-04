@@ -66,13 +66,19 @@ def classify_descriptions(descriptions: list[str]) -> ClassificationResult:
         raise LLMUnavailableError(str(e)) from e
 
 
-def run_classification(db: Session, invoice: Invoice) -> dict:
+def run_classification(db: Session, invoice: Invoice, only_uncategorized: bool = False) -> dict:
     """Returns a summary dict for the Orchestrator's log, e.g.
-    {"classified": 2, "low_confidence": 0, "fallback": 0}."""
-    if not invoice.items:
+    {"classified": 2, "low_confidence": 0, "fallback": 0}.
+
+    only_uncategorized=True (used after an invoice edit) leaves every line
+    that already has a category alone and classifies just the new ones -
+    re-classifying everything on each edit would churn categories that were
+    fine (and a person may rely on)."""
+    items = [i for i in invoice.items if not (only_uncategorized and i.category)]
+    if not items:
         return {"classified": 0, "low_confidence": 0, "fallback": 0}
 
-    descriptions = [item.description for item in invoice.items]
+    descriptions = [item.description for item in items]
     summary = {"classified": 0, "low_confidence": 0, "fallback": 0}
 
     try:
@@ -81,7 +87,7 @@ def run_classification(db: Session, invoice: Invoice) -> dict:
     except LLMUnavailableError:
         by_description = {}
 
-    for item in invoice.items:
+    for item in items:
         match = by_description.get(item.description.strip().lower())
         if match:
             item.category = match.category

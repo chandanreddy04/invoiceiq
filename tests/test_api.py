@@ -1889,3 +1889,63 @@ def test_an_async_payment_succeeded_event_records_the_money(client, monkeypatch)
     db = client.session_factory()
     assert db.get(Invoice, invoice_id).payment_status.value == "paid"
     db.close()
+
+
+# --- Editing an invoice re-assesses it (and refuses edits that break the ledger) ----
+
+def _incoming(client, number, price):
+    return client.post("/invoices", json={
+        "direction": "incoming", "invoice_number": number, "vendor_id": 1,
+        "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+        "items": [{"description": "Flour", "quantity": 1, "unit_price": price}],
+    }).json()
+
+
+def test_editing_the_amount_through_the_api_reassesses_the_invoice(client):
+    for n, price in (("H-1", 100), ("H-2", 105), ("H-3", 98)):
+        _incoming(client, n, price)
+    target = _incoming(client, "EDIT-ME", 100)
+    assert target["invoice_status"] == "validated"
+
+    resp = client.put(f"/invoices/{target['id']}", json={"items": [{"description": "Flour", "quantity": 1, "unit_price": 100000}]})
+
+    assert resp.status_code == 200
+    body = client.get(f"/invoices/{target['id']}").json()
+    assert float(body["risk_score"]) >= 0.7 and body["invoice_status"] == "pending_review"
+
+
+def test_the_api_refuses_an_edit_to_a_duplicate_invoice_number(client):
+    _incoming(client, "FIRST", 10)
+    second = _incoming(client, "SECOND", 10)
+    resp = client.put(f"/invoices/{second['id']}", json={"invoice_number": "FIRST"})
+    assert resp.status_code == 422 and "already exists" in resp.json()["detail"]
+    assert client.get(f"/invoices/{second['id']}").json()["invoice_number"] == "SECOND"
+
+
+def test_the_api_refuses_to_cut_a_total_below_what_is_paid(client):
+    from datetime import date
+    from decimal import Decimal
+    from app.models.models import Payment
+    inv = _incoming(client, "PAID-80", 100)
+    db = client.session_factory()
+    db.add(Payment(invoice_id=inv["id"], amount=Decimal("80.00"), paid_date=date(2026, 2, 1), method="bank_transfer", status="completed"))
+    db.commit()
+    db.close()
+
+    resp = client.put(f"/invoices/{inv['id']}", json={"items": [{"description": "Flour", "quantity": 1, "unit_price": 50}]})
+
+    assert resp.status_code == 422 and "credit note" in resp.json()["detail"]
+    assert float(client.get(f"/invoices/{inv['id']}").json()["total"]) == 100.0
+
+
+def test_the_web_edit_form_shows_the_error_and_keeps_the_invoice_for_a_duplicate_number(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    _incoming(client, "WEB-FIRST", 10)
+    second = _incoming(client, "WEB-SECOND", 10)
+    resp = client.post(f"/web/invoices/{second['id']}", data={
+        "invoice_number": "WEB-FIRST", "vendor_id": "1", "invoice_date": "2026-01-01", "due_date": "2026-01-31",
+        "tax": "0", "discount": "0", "currency": "USD", "payment_status": "unpaid",
+        "item_description_0": "Flour", "item_quantity_0": "1", "item_unit_price_0": "10",
+    }, follow_redirects=False)
+    assert resp.status_code == 422 and "already exists" in resp.text
+    assert client.get(f"/invoices/{second['id']}").json()["invoice_number"] == "WEB-SECOND"

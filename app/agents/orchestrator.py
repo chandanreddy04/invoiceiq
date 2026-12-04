@@ -81,6 +81,26 @@ def run_invoice_pipeline(db: Session, invoice: Invoice) -> str:
     return task_id
 
 
+def run_invoice_recheck(db: Session, invoice: Invoice, previous_status) -> str:
+    """The invoice pipeline's counterpart for an EDIT: re-assess risk (which
+    may escalate the invoice to review, never quietly clear it - see
+    fraud_risk_agent.run_fraud_recheck) and classify any line items that
+    do not have a category yet. Called by invoice_service.update_invoice
+    only when something material actually changed."""
+    task_id = str(uuid.uuid4())[:8]
+    _log_step(
+        db, task_id, invoice.id, "fraud_risk_agent",
+        lambda: fraud_risk_agent.run_fraud_recheck(db, invoice, previous_status) and "re-assessed after edit",
+        input_summary=f"EDIT of invoice #{invoice.invoice_number}, total={invoice.total}, was {previous_status.value}",
+    )
+    _log_step(
+        db, task_id, invoice.id, "classification_agent",
+        lambda: classification_agent.run_classification(db, invoice, only_uncategorized=True),
+        input_summary=f"{sum(1 for i in invoice.items if not i.category)} uncategorized line item(s) after edit",
+    )
+    return task_id
+
+
 def route_query(db: Session, org_id: int, question: str) -> dict:
     """The second kind of task the Orchestrator handles: an open-ended
     English question instead of a new-invoice event. Routing here is

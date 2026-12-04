@@ -164,18 +164,89 @@ def create_invoice(db: Session, org_id: int, payload: InvoiceCreate) -> Invoice:
     return invoice
 
 
+def _material_snapshot(invoice: Invoice) -> tuple:
+    """Everything about an invoice that the risk assessment reads or that
+    changes what is owed: used to tell a real edit from a form re-submitted
+    unchanged (the web form always sends every field back)."""
+    return (
+        invoice.invoice_number, invoice.vendor_id, invoice.customer_id, invoice.invoice_date, invoice.due_date,
+        invoice.tax, invoice.discount, invoice.currency, invoice.total,
+        tuple((i.description.strip().lower(), i.quantity, i.unit_price) for i in invoice.items),
+    )
+
+
 def update_invoice(db: Session, invoice: Invoice, payload: InvoiceUpdate) -> Invoice:
-    """Raises InvoiceValidationError (from validation_service) on bad input."""
+    """Raises InvoiceValidationError (from validation_service) on bad input.
+
+    Everything is validated BEFORE anything is changed, so a rejected edit
+    leaves the invoice exactly as it was. Beyond field-level checks, an edit
+    may not:
+      - take a number/party that duplicates another invoice (create already
+        refused this; edit did not),
+      - leave the due date before the invoice date,
+      - change the currency, or cut the total below what is already paid or
+        credited, once money is recorded against the invoice (use a credit
+        note to correct a billed amount; the ledger would stop adding up).
+    After a MATERIAL edit - amount, party, number, dates, currency or line
+    items, not merely a status label - the invoice is re-assessed: see
+    orchestrator.run_invoice_recheck()."""
     data = payload.model_dump(exclude_unset=True)
     items_payload = data.pop("items", None)
+    before = _material_snapshot(invoice)
+    previous_status = invoice.invoice_status
 
+    def effective(field):
+        return data[field] if data.get(field) is not None else getattr(invoice, field)
+
+    # A party id may legitimately be set to None (the web form sends the blank one
+    # explicitly), so for those "present in the payload" decides, not "not None".
+    number = effective("invoice_number")
+    vendor_id = data["vendor_id"] if "vendor_id" in data else invoice.vendor_id
+    customer_id = data["customer_id"] if "customer_id" in data else invoice.customer_id
+    if (number, vendor_id, customer_id) != (invoice.invoice_number, invoice.vendor_id, invoice.customer_id):
+        dup = check_duplicate_invoice(
+            db, invoice.organization_id, vendor_id, number, customer_id=customer_id, exclude_invoice_id=invoice.id,
+        )
+        if dup is not None:
+            party_label = "vendor" if vendor_id is not None else "customer"
+            raise InvoiceValidationError(
+                f"Invoice number '{number}' already exists for this {party_label} (invoice #{dup.id})."
+            )
+
+    invoice_date, due_date = effective("invoice_date"), effective("due_date")
+    if items_payload is not None:
+        validate_invoice_input(payload.items, due_date, invoice_date)
+    elif due_date < invoice_date:
+        raise InvoiceValidationError("Due date cannot be before the invoice date.")
+
+    tax, discount = effective("tax"), effective("discount")
+    if items_payload is not None:
+        _, new_total, line_totals = calculate_invoice_totals(payload.items, tax, discount)
+    elif "tax" in data or "discount" in data:
+        new_total = (invoice.subtotal + tax - discount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    else:
+        new_total = invoice.total
+
+    new_currency = effective("currency")
+    if new_total != invoice.total or new_currency != invoice.currency:
+        from app.services import balance_service
+        settled = balance_service.amount_paid(db, invoice.id) + balance_service.amount_credited(db, invoice.id)
+        if settled > 0:
+            if new_currency != invoice.currency:
+                raise InvoiceValidationError(
+                    f"The currency cannot be changed: {settled} {invoice.currency} is already paid or credited against this invoice."
+                )
+            if new_total < settled:
+                raise InvoiceValidationError(
+                    f"The total cannot go below {settled} {invoice.currency}, which is already paid or credited. "
+                    "Issue a credit note to correct a billed amount."
+                )
+
+    # --- validated: now apply -------------------------------------------------
     for field, value in data.items():
         setattr(invoice, field, value)
 
     if items_payload is not None:
-        validate_invoice_input(payload.items, invoice.due_date, invoice.invoice_date)
-        subtotal, total, line_totals = calculate_invoice_totals(payload.items, invoice.tax, invoice.discount)
-
         # Rebuilding items wholesale would otherwise silently wipe the
         # category the Classification Agent already set, on every save -
         # even edits that didn't touch line items at all (the form always
@@ -193,15 +264,19 @@ def update_invoice(db: Session, invoice: Invoice, payload: InvoiceUpdate) -> Inv
             )
             for i, item in enumerate(payload.items)
         ]
-        invoice.subtotal = subtotal
-        invoice.total = total
+        invoice.subtotal, _, _ = calculate_invoice_totals(payload.items, invoice.tax, invoice.discount)
+        invoice.total = new_total
     elif "tax" in data or "discount" in data:
-        invoice.total = (invoice.subtotal + invoice.tax - invoice.discount).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_UP
-        )
+        invoice.total = new_total
 
     db.commit()
     db.refresh(invoice)
+
+    if _material_snapshot(invoice) != before:
+        from app.agents.orchestrator import run_invoice_recheck
+        run_invoice_recheck(db, invoice, previous_status)
+        db.refresh(invoice)
+
     return invoice
 
 
