@@ -9,6 +9,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15          # a normal run takes about 2; a stuck one should fail fast, not sit for the 6-hour default
 
     # A real PostgreSQL for the tests marked `postgres` (backup/restore on the
     # production database engine). Everything else still runs on SQLite.
@@ -40,6 +41,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run fast test suite (no local LLM or browser required)
+        timeout-minutes: 10
         env:
           POSTGRES_TEST_URL: postgresql://invoiceiq_test:invoiceiq_test@localhost:5432/invoiceiq_test
         run: pytest -m "not llm and not e2e" -v

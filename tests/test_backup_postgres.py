@@ -17,7 +17,7 @@ from decimal import Decimal
 
 import pytest
 from sqlalchemy import create_engine, func
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import close_all_sessions, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database.session import Base
@@ -41,6 +41,9 @@ def pg():
     engine = create_engine(URL)
     reset(engine)
     yield engine
+    # An ORM session left open by a test holds a transaction (and locks) on these tables, and
+    # DROP TABLE would then wait for it forever. Close every session first, whatever the test did.
+    close_all_sessions()
     Base.metadata.drop_all(engine)
     engine.dispose()
 
@@ -101,8 +104,11 @@ def test_documents_and_logins_survive_a_postgres_restore(pg, tmp_path):
     reset(pg)
     backup_service.restore_backup(pg, path)
     session = sessionmaker(bind=pg)()
-    assert session.query(StoredDocument).one().content == b"%PDF-1.4 original \x00\xff bytes"
-    assert verify_password("secret-pass-1", session.query(User).one().password_hash)
+    try:
+        assert session.query(StoredDocument).one().content == b"%PDF-1.4 original \x00\xff bytes"
+        assert verify_password("secret-pass-1", session.query(User).one().password_hash)
+    finally:
+        session.close()
 
 
 def test_a_sqlite_backup_restores_into_postgres(pg, tmp_path):
