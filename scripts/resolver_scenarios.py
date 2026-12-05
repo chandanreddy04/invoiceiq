@@ -343,7 +343,7 @@ SCENARIOS: list[Scenario] = [
     ),
     Scenario(
         "overpayment",
-        "450 against 400 owed - 50 too much; no on-account credit in this app, so a person decides.",
+        "450 against 400 owed - 50 too much; a person decides what happens to the excess (it can be kept on account).",
         _overpayment, "needs_review", Hypothesis.OVERPAYMENT,
     ),
     Scenario(

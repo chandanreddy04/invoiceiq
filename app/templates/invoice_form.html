@@ -270,6 +270,27 @@ function streamRiskExplanation(invoiceId) {
 </form>
 {% endif %}
 
+{% if credit_notice %}<div class="flash {{ credit_notice[0] }}">{{ credit_notice[1] }}</div>{% endif %}
+{% if usable_credits %}
+<h3>On-account credit</h3>
+<p class="confidence">{{ "This customer" if invoice.customer_id else "This vendor" }} has money held on account. Applying it pays this invoice down by recording a payment of method "on_account_credit"; the credit's available amount drops by the same figure.</p>
+<form method="post" action="/web/invoices/{{ invoice.id }}/apply-credit">
+    <div class="row">
+        <div>
+            <label>Credit</label>
+            <select name="credit_id">
+                {% for credit, left in usable_credits %}<option value="{{ credit.id }}">{{ left }} {{ credit.currency }} available (from {{ credit.created_at.strftime("%Y-%m-%d") }})</option>{% endfor %}
+            </select>
+        </div>
+        <div>
+            <label>Amount to apply (up to {{ remaining_creditable }} still owed)</label>
+            <input type="number" step="0.01" name="amount" max="{{ remaining_creditable }}" value="{{ [usable_credits[0][1], remaining_creditable]|min }}" required>
+        </div>
+    </div>
+    <button type="submit" class="secondary">Apply credit</button>
+</form>
+{% endif %}
+
 {% if invoice.direction.value == "outgoing" %}
 <h3>Credit Notes</h3>
 <p class="confidence">A credit note references this invoice rather than editing it - the invoice stays the historical record of what was actually billed. Issuing one does not change this invoice's payment status automatically; that's still a separate, explicit decision.</p>

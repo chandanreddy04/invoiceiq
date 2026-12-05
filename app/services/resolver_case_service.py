@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app.agents import cash_application_agent
 from app.core import config
 from app.models.models import BankTransaction, Invoice, PaymentStatus, ResolverCase, SuggestedAllocation
-from app.services import balance_service, credit_note_service
+from app.services import balance_service, credit_note_service, on_account_service
 from app.services import reconciliation_resolver as resolver
 from app.services.reconciliation_resolver import Hypothesis, Resolution
 
@@ -61,6 +61,27 @@ def writeoff_offer(resolution: Resolution) -> Decimal | None:
     return best.invoice_gap
 
 
+def onaccount_offer(resolution: Resolution) -> Decimal | None:
+    """The amount that could be KEPT ON ACCOUNT for the payer, if this
+    resolution offers it - else None. Two readings qualify, both only when the
+    resolver is sure whose money it is (a score of at least
+    RESOLVER_ONACCOUNT_MIN_SCORE: the memo cites the invoice, or names the party):
+      - an overpayment: the invoice is paid what it owes, the excess is kept
+      - money from a known party with nothing open that fits ("invoice not yet
+        entered"): all of it is kept, to apply when the invoice exists
+    Never when something blocks the reading (a violation)."""
+    best = resolution.best
+    if best is None or best.violations or best.party_id is None or best.unapplied_cash <= 0:
+        return None
+    if best.score < config.RESOLVER_ONACCOUNT_MIN_SCORE:
+        return None
+    if best.hypothesis == Hypothesis.OVERPAYMENT and len(best.allocations) == 1:
+        return best.unapplied_cash
+    if best.hypothesis == Hypothesis.INVOICE_NOT_ENTERED and not best.allocations:
+        return best.unapplied_cash
+    return None
+
+
 def save_resolution(db: Session, org_id: int, resolution: Resolution) -> ResolverCase:
     """Upsert: one case per transaction, always the latest answer. Does not
     commit - the caller owns the transaction."""
@@ -81,6 +102,7 @@ def save_resolution(db: Session, org_id: int, resolution: Resolution) -> Resolve
     ])
     case.source = "scripted"
     case.writeoff_gap = writeoff_offer(resolution)
+    case.onaccount_amount = onaccount_offer(resolution)
     return case
 
 
@@ -91,6 +113,8 @@ def case_view(case: ResolverCase) -> dict:
         "allocations": json.loads(case.allocations_json), "evidence": json.loads(case.evidence_json),
         "alternatives": json.loads(case.alternatives_json),
         "writeoff_gap": case.writeoff_gap,
+        "onaccount_amount": case.onaccount_amount,
+        "onaccount_applies": bool(json.loads(case.allocations_json)),   # False: nothing to pay, all of it is kept
     }
 
 
@@ -236,3 +260,55 @@ def write_off_gap(db: Session, org_id: int, txn: BankTransaction, user_email: st
         db.rollback()                       # the payment is rolled back with it: all or nothing
         return AcceptResult(False, "stale")
     return AcceptResult(True, "written_off", (invoice.id,))
+
+
+def keep_on_account(db: Session, org_id: int, txn: BankTransaction, user_email: str, is_owner: bool) -> AcceptResult:
+    """Apply what the invoice owes (if the payment is for one) and keep the
+    rest ON ACCOUNT for the payer, together or not at all. Re-derived from
+    the current ledger first, like accept_case(); the same owner-approval
+    limit applies (the amount is the whole transaction). Codes:
+      kept_on_account | not_open | no_onaccount | changed | needs_owner | stale"""
+    if txn.status != "unmatched":
+        return AcceptResult(False, "not_open")
+    case = db.query(ResolverCase).filter(ResolverCase.bank_transaction_id == txn.id).first()
+    if case is None or case.onaccount_amount is None:
+        return AcceptResult(False, "no_onaccount")
+
+    fresh = resolver.resolve_transaction(db, org_id, txn)
+    amount = onaccount_offer(fresh)
+    shown = {(a["invoice_id"], Decimal(a["amount"])) for a in json.loads(case.allocations_json)}
+    if amount is None or amount != Decimal(case.onaccount_amount) or {(a.invoice_id, a.amount) for a in fresh.best.allocations} != shown:
+        save_resolution(db, org_id, fresh)
+        db.commit()
+        return AcceptResult(False, "changed")
+    if abs(txn.amount) > config.RESOLVER_OWNER_APPROVAL_ABOVE and not is_owner:
+        return AcceptResult(False, "needs_owner")
+
+    party_id = fresh.best.party_id
+    customer_id, vendor_id = (party_id, None) if txn.amount > 0 else (None, party_id)
+    try:
+        invoice_ids = []
+        if fresh.best.allocations:
+            db.query(SuggestedAllocation).filter(SuggestedAllocation.bank_transaction_id == txn.id).delete()
+            for line in fresh.best.allocations:
+                db.add(SuggestedAllocation(bank_transaction_id=txn.id, invoice_id=line.invoice_id, amount=line.amount, kind="resolver"))
+                invoice_ids.append(line.invoice_id)
+            db.flush()
+            if not cash_application_agent.apply_allocation(db, txn):
+                db.rollback()
+                return AcceptResult(False, "stale")
+        else:
+            txn.status = "matched"
+        on_account_service.create_credit(
+            db, org_id, customer_id=customer_id, vendor_id=vendor_id, amount=amount, currency=txn.currency, created_by=user_email,
+            note=f"Kept on account from bank transaction #{txn.id} ({txn.transaction_date}): {txn.description[:200]}",
+            source_bank_transaction_id=txn.id, commit=False,
+        )
+        txn.suggested_invoice_id = None
+        case.decision = "kept_on_account"
+        case.decided_by = user_email
+        db.commit()
+    except on_account_service.OnAccountError:
+        db.rollback()
+        return AcceptResult(False, "stale")
+    return AcceptResult(True, "kept_on_account", tuple(invoice_ids))

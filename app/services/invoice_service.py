@@ -281,7 +281,8 @@ def update_invoice(db: Session, invoice: Invoice, payload: InvoiceUpdate) -> Inv
 
 
 def delete_invoice(db: Session, invoice: Invoice) -> None:
-    from app.services import document_service
+    from app.services import document_service, on_account_service
     document_service.delete_for_invoice(db, invoice)     # its original document goes with it
+    on_account_service.remove_applications_for_invoice(db, invoice.id)   # credit that paid it becomes available again
     db.delete(invoice)
     db.commit()

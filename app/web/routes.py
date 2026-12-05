@@ -32,11 +32,11 @@ from app.database.session import get_db
 from app.models.models import (
     Invoice, Customer, Vendor, InvoiceDirection, PaymentStatus, InvoiceStatus,
     FraudFlag, AgentLog, Communication, ApprovalRequest, User, AuditLog, CreditNote, BankTransaction,
-    SuggestedAllocation, UserRole,
+    SuggestedAllocation, UserRole, OnAccountCredit,
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
-from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service
+from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services.validation_service import InvoiceValidationError
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
@@ -643,7 +643,7 @@ async def web_create_invoice(request: Request, db: Session = Depends(get_db), cu
 
 
 @router.get("/invoices/{invoice_id}", response_class=HTMLResponse)
-def web_view_invoice(invoice_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+def web_view_invoice(invoice_id: int, request: Request, credit: str = "", db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     invoice = invoice_service.get_invoice(db, invoice_id)
     if invoice is None:
         # Real bug found live: this route used to fall through and try to
@@ -667,10 +667,12 @@ def web_view_invoice(invoice_id: int, request: Request, db: Session = Depends(ge
     credit_notes = credit_note_service.get_credit_notes_for_invoice(db, invoice_id) if invoice else []
     remaining_creditable = credit_note_service.remaining_creditable(db, invoice) if invoice else None
     paid_total = credit_note_service.total_paid(db, invoice_id) if invoice else None
+    usable_credits = on_account_service.available_for_invoice(db, invoice) if remaining_creditable else []
     return templates.TemplateResponse(
         "invoice_form.html",
         {
             "request": request, "invoice": invoice, "vendors": vendors, "customers": customers,
+            "usable_credits": usable_credits, "credit_notice": _CREDIT_NOTICES.get(credit),
             "values": {}, "line_items": None, "extraction": None,
             "form_action": f"/web/invoices/{invoice_id}", "fraud_flag": fraud_flag, "comms": comms,
             "credit_notes": credit_notes, "remaining_creditable": remaining_creditable, "paid_total": paid_total,
@@ -1000,6 +1002,11 @@ _RESOLVER_NOTICES = {
     "no_proposal": ("", "There is no proposal to accept for that transaction."),
     "written_off": ("success", "Done. The payment was applied and the short amount was written off with a credit note; the invoice is now paid."),
     "no_writeoff": ("", "There is no write-off to make for that transaction."),
+    "kept_on_account": ("success", "Done. The invoice was paid what it owed and the rest is now held on account for the payer - see their customer or vendor page."),
+    "no_onaccount": ("", "There is nothing to keep on account for that transaction."),
+    "onaccount_needs_owner": ("", "Nothing was recorded: this amount is above the owner-approval limit. Ask the account owner to do it."),
+    "onaccount_changed": ("", "Nothing was recorded: the ledger changed since this was offered, so it was re-checked and is shown again below."),
+    "onaccount_stale": ("", "Nothing was recorded: the invoice no longer owes what it did (it may have been paid, credited or rejected)."),
     "writeoff_needs_owner": ("", "Nothing was written off: only the account owner can write off a short payment."),
     "writeoff_changed": ("", "Nothing was written off: the ledger changed since this was offered, so it was re-checked and is shown again below."),
     "writeoff_stale": ("", "Nothing was written off or applied: the invoice no longer owes what it did (it may have been paid, credited or rejected)."),
@@ -1110,6 +1117,25 @@ def web_reconciliation_write_off_gap(txn_id: int, db: Session = Depends(get_db),
         current_user.email, {"invoice_ids": list(outcome.invoice_ids)} if outcome.ok else None,
     )
     code = f"writeoff_{outcome.code}" if outcome.code in ("needs_owner", "changed", "stale") else outcome.code
+    return RedirectResponse(f"/web/reconciliation?msg={code}", status_code=303)
+
+
+@router.post("/reconciliation/{txn_id}/keep-on-account")
+def web_reconciliation_keep_on_account(txn_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+    """Applies what an invoice owes and holds the excess (or, with no invoice entered yet,
+    the whole payment) on account for the payer - all or nothing. Over the owner-approval
+    limit it needs an owner. See resolver_case_service.keep_on_account()."""
+    txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
+    if txn is None:
+        return RedirectResponse("/web/reconciliation", status_code=303)
+    outcome = resolver_case_service.keep_on_account(
+        db, DEFAULT_ORG_ID, txn, user_email=current_user.email, is_owner=current_user.role == UserRole.owner,
+    )
+    _audit(
+        db, "bank_transaction", txn_id, "keep_on_account" if outcome.ok else f"keep_on_account_refused_{outcome.code}",
+        current_user.email, {"invoice_ids": list(outcome.invoice_ids)} if outcome.ok else None,
+    )
+    code = f"onaccount_{outcome.code}" if outcome.code in ("needs_owner", "changed", "stale") else outcome.code
     return RedirectResponse(f"/web/reconciliation?msg={code}", status_code=303)
 
 
@@ -1279,6 +1305,7 @@ def web_vendor_detail(vendor_id: int, request: Request, db: Session = Depends(ge
     return templates.TemplateResponse("vendor_detail.html", {
         "request": request, "vendor": vendor, "invoices": invoices, "total_billed": total_billed,
         "risky_count": len(risky), "current_user": current_user,
+        "credits": _credit_rows(db, vendor_id=vendor_id), "is_owner": current_user.role == UserRole.owner,
     })
 
 
@@ -1319,6 +1346,14 @@ async def web_create_customer(request: Request, db: Session = Depends(get_db), c
     return RedirectResponse("/web/customers", status_code=303)
 
 
+def _credit_rows(db: Session, customer_id: int | None = None, vendor_id: int | None = None) -> list[dict]:
+    """A party's on-account credits for display: the credit and what is still available of it."""
+    return [
+        {"credit": c, "available": on_account_service.available(db, c)}
+        for c in on_account_service.credits_for_party(db, DEFAULT_ORG_ID, customer_id=customer_id, vendor_id=vendor_id)
+    ]
+
+
 @router.get("/customers/{customer_id}", response_class=HTMLResponse)
 def web_customer_detail(customer_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     customer = db.query(Customer).filter(Customer.id == customer_id, Customer.organization_id == DEFAULT_ORG_ID).first()
@@ -1330,6 +1365,7 @@ def web_customer_detail(customer_id: int, request: Request, db: Session = Depend
     return templates.TemplateResponse("customer_detail.html", {
         "request": request, "customer": customer, "invoices": invoices, "total_billed": total_billed,
         "current_user": current_user,
+        "credits": _credit_rows(db, customer_id=customer_id), "is_owner": current_user.role == UserRole.owner,
     })
 
 
@@ -1423,6 +1459,54 @@ def web_generate_pay_link(invoice_id: int, db: Session = Depends(get_db), curren
     if invoice is not None:
         invoice_service.get_or_create_public_token(db, invoice)
     return RedirectResponse(f"/web/invoices/{invoice_id}", status_code=303)
+
+
+_CREDIT_NOTICES = {
+    "applied": ("success", "Applied. The on-account credit was used to pay this invoice."),
+    "invalid": ("error", "Nothing was applied: that amount is not available (it may exceed the credit, or what the invoice still owes), or the invoice is held for review."),
+}
+
+
+@router.post("/invoices/{invoice_id}/apply-credit")
+async def web_apply_on_account_credit(invoice_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+    """Pays down an invoice from the same customer's/vendor's on-account credit.
+    Every rule (same party, same currency, never more than is available or owed,
+    not while held for review) lives in on_account_service.apply_credit()."""
+    form = await request.form()
+    invoice = invoice_service.get_invoice(db, invoice_id)
+    if invoice is None or invoice.organization_id != DEFAULT_ORG_ID:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+    outcome = "invalid"
+    try:
+        credit = db.get(OnAccountCredit, int(form.get("credit_id") or 0))
+        amount = Decimal(form.get("amount") or "0")
+        if credit is not None:
+            on_account_service.apply_credit(db, credit, invoice, amount, applied_by=current_user.email)
+            _audit(db, "invoice", invoice_id, "apply_credit", current_user.email, {"credit_id": credit.id, "amount": str(amount)})
+            outcome = "applied"
+    except (on_account_service.OnAccountError, InvalidOperation, ValueError) as e:
+        db.rollback()
+        logger.warning("On-account credit not applied to invoice %s: %s", invoice_id, e)
+    return RedirectResponse(f"/web/invoices/{invoice_id}?credit={outcome}", status_code=303)
+
+
+@router.post("/credits/{credit_id}/refund")
+async def web_record_credit_refund(credit_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_owner)):
+    """Owner-only. RECORDS that some of a credit was sent back to the payer (the transfer itself
+    happens outside this app); it reduces what is available and never goes below zero."""
+    form = await request.form()
+    credit = db.get(OnAccountCredit, credit_id)
+    if credit is None or credit.organization_id != DEFAULT_ORG_ID:
+        raise HTTPException(status_code=404, detail="Credit not found.")
+    try:
+        amount = Decimal(form.get("amount") or "0")
+        on_account_service.record_refund(db, credit, amount)
+        _audit(db, "on_account_credit", credit_id, "refund", current_user.email, {"amount": str(amount), "note": (form.get("note") or "")[:200]})
+    except (on_account_service.OnAccountError, InvalidOperation) as e:
+        db.rollback()
+        logger.warning("Credit refund not recorded for credit %s: %s", credit_id, e)
+    back = f"/web/customers/{credit.customer_id}" if credit.customer_id is not None else f"/web/vendors/{credit.vendor_id}"
+    return RedirectResponse(back, status_code=303)
 
 
 @router.post("/invoices/{invoice_id}/credit-notes/new")

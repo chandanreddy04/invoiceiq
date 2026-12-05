@@ -40,8 +40,9 @@ Fees, discounts, overpayments, duplicates, refunds and "invoice not yet
 entered" are NEVER proposals - each needs a human decision; the resolver
 explains it instead. (A short payment that fits the fee policy and is well
 identified may be applied and written off by an OWNER, as an explicit action -
-see resolver_case_service.write_off_gap(). There is still no on-account
-credit, so an overpayment has nowhere to go.)
+see resolver_case_service.write_off_gap(). An overpayment's excess, or money
+from a known payer with no open invoice, can likewise be KEPT ON ACCOUNT - see
+resolver_case_service.keep_on_account() and on_account_service.)
 """
 
 from dataclasses import dataclass, field
@@ -102,8 +103,9 @@ _NEEDS_DECISION = {
         "otherwise follow up for the difference."
     ),
     Hypothesis.OVERPAYMENT: (
-        "Looks like an overpayment. This app has no on-account credit, so a person must decide what to "
-        "do with the excess (apply the owed amount and refund or hold the rest)."
+        "Looks like an overpayment. A person must decide what to do with the excess: where the payer is "
+        "clearly identified it can be kept on account (and applied to a later invoice or refunded); "
+        "otherwise apply the owed amount and handle the rest by hand."
     ),
     Hypothesis.DUPLICATE_PAYMENT: "Looks like a duplicate of a payment already recorded - check before applying anything.",
     Hypothesis.REFUND: "Looks like money coming back (a refund), not a payment against an invoice.",
@@ -128,6 +130,7 @@ class Candidate:
     score: float = 0.0
     evidence: list[str] = field(default_factory=list)
     violations: list[str] = field(default_factory=list)
+    party_id: int | None = None        # whose money this is, when the reading identifies them (overpayment, not-yet-entered)
 
     @property
     def invoice_ids(self) -> frozenset:
@@ -282,7 +285,7 @@ def _overpayment(ctx: _Ctx) -> list[Candidate]:
             excess = ctx.amount - inv.remaining
             if excess > inv.remaining * OVERPAYMENT_MAX_EXCESS_FRACTION:
                 continue
-            c = Candidate(Hypothesis.OVERPAYMENT, [_line(inv, inv.remaining)], unapplied_cash=excess)
+            c = Candidate(Hypothesis.OVERPAYMENT, [_line(inv, inv.remaining)], unapplied_cash=excess, party_id=inv.party_id)
             c.evidence.append(f"Payment is {excess} more than the {inv.remaining} owed on {inv.number}.")
             out.append(c)
     return out
@@ -330,7 +333,7 @@ def _not_entered(ctx: _Ctx, payable: list[Candidate]) -> list[Candidate]:
         return []
     owed = [inv.remaining for inv in ctx.open if inv.party_id == best_id]
     c = Candidate(
-        Hypothesis.INVOICE_NOT_ENTERED, [], unapplied_cash=ctx.amount,
+        Hypothesis.INVOICE_NOT_ENTERED, [], unapplied_cash=ctx.amount, party_id=best_id,
         score=min(_BASE_SCORE[Hypothesis.INVOICE_NOT_ENTERED] + 0.30 * ctx.party_scores[best_id], 1.0),
     )
     c.evidence.append(

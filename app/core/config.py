@@ -165,3 +165,7 @@ DOCUMENT_ORPHAN_DAYS = int(os.getenv("DOCUMENT_ORPHAN_DAYS", "7"))
 # A short payment (bank fee, early-payment discount) may be written off by an
 # OWNER only when the resolver is at least this sure which invoice it paid.
 RESOLVER_WRITEOFF_MIN_SCORE = float(os.getenv("RESOLVER_WRITEOFF_MIN_SCORE", "0.60"))
+
+# Keeping an overpayment's excess (or money for an invoice not entered yet) on
+# account requires the resolver to be at least this sure whose money it is.
+RESOLVER_ONACCOUNT_MIN_SCORE = float(os.getenv("RESOLVER_ONACCOUNT_MIN_SCORE", "0.60"))

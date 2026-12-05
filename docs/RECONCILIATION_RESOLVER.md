@@ -16,7 +16,8 @@ evidence:
 | Exact match, final instalment of a part-paid invoice, bundle of one party's invoices | yes, if clearly ahead |
 | Part payment (instalment) | yes, if clearly ahead and no full-settlement reading exists |
 | Short by a bank fee / discount | never a plain proposal, but an **owner** may *apply the payment and write the gap off* with a credit note (see below) |
-| Overpayment, duplicate of a recorded payment, refund, invoice not yet entered, unrelated | never - the app has no on-account credit, so these are explained and left to a person |
+| Overpayment, invoice not yet entered | never a plain proposal, but when the payer is clearly identified the excess (or all of it) can be **kept on account** (see below) |
+| Duplicate of a recorded payment, refund, unrelated | never - explained and left to a person |
 
 Evidence it uses: invoice numbers in the memo, the customer/vendor named, how
 close the date is to the due date, **memo words that appear in one invoice's
@@ -57,8 +58,31 @@ numbered credit note for the gap (reason and bank transaction recorded), leaving
 the invoice paid. If either half fails, neither is recorded. It works the same way
 for a vendor bill paid short. Every write-off and every refusal is audit-logged.
 
-What is still not handled: **overpayments** (excess money has nowhere to live - there
-is no customer credit balance), refunds and duplicates stay with a person.
+## Keeping money on account
+
+Money that belongs to a payer but not (all) to an invoice - an overpayment's
+excess, or a deposit received before its invoice was entered - used to have
+nowhere to go. It is now held as an **on-account credit** for that customer (or,
+when we overpaid a vendor, that vendor):
+
+- **From the Reconciliation page**, when the resolver is sure whose money it is
+  (the memo cites the invoice, or names the payer; `RESOLVER_ONACCOUNT_MIN_SCORE`),
+  an *Apply & keep X on account* button applies what the invoice owes and holds the
+  rest - or, with no invoice entered yet, *Keep X on account* holds it all.
+  Payment and credit are recorded together or not at all; the same
+  owner-approval amount limit as Accept applies. A payment more than double what the
+  invoice owes is never split automatically: it is held whole.
+- **Using it:** an open invoice of the *same* customer/vendor in the *same* currency
+  shows an *Apply credit* form. Applying writes an ordinary payment
+  (`method="on_account_credit"`), so balances still come from one place. It can
+  never exceed what is available or what the invoice owes, and never pays an
+  invoice held for review.
+- **Refunding:** an owner can *record* that some of a credit was sent back. The app
+  never sends money; it only keeps the record honest.
+- Credits show on the customer/vendor page (amount, applied, refunded, available).
+  Deleting an invoice returns the credit that had paid it. Backups include them.
+
+What is still not handled: refunds and duplicates stay with a person.
 
 ## What was measured
 
@@ -124,8 +148,8 @@ beats the plain-code arm with zero wrong-confident proposals.
 
 ## Known limits
 
-- There is no on-account (customer credit) balance, so an overpayment is explained
-  but cannot be applied; a person decides whether to refund it.
+- On-account credit is held per customer/vendor and currency; there is no combined
+  customer statement or credit-against-several-invoices wizard (apply it invoice by invoice).
 - Line-item evidence trusts text from uploaded invoices. It is only ever
   compared as words (never followed), and a proposal still needs a person's click,
   but an invoice stuffed with a memo's likely words could pull a payment toward it.

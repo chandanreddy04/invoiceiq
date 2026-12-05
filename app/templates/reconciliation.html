@@ -92,6 +92,19 @@
                     {% endif %}
                 </div>
                 {% endif %}
+                {% if rc.onaccount_amount %}
+                <div style="margin-top:0.35rem;">
+                    <span class="confidence">
+                        {% if rc.onaccount_applies %}This looks like an <strong>overpayment</strong>: apply what the invoice owes and keep the extra <strong>{{ rc.onaccount_amount }} {{ txn.currency }}</strong> on account for the payer (to apply to a later invoice, or to refund).
+                        {% else %}This is money from a known payer with nothing open that fits - perhaps a deposit or an invoice not entered yet. You can keep all <strong>{{ rc.onaccount_amount }} {{ txn.currency }}</strong> on account for them and apply it when the invoice exists.{% endif %}
+                    </span><br>
+                    {% if txn.amount|abs > owner_limit and not is_owner %}
+                    <span class="confidence">⚠️ Above {{ owner_limit }}: only the account owner can do this.</span>
+                    {% else %}
+                    <form method="post" action="/web/reconciliation/{{ txn.id }}/keep-on-account" style="display:inline;"><button type="submit" style="font-size:0.85em;">🏦 {% if rc.onaccount_applies %}Apply &amp; keep {{ rc.onaccount_amount }} on account{% else %}Keep {{ rc.onaccount_amount }} on account{% endif %}</button></form>
+                    {% endif %}
+                </div>
+                {% endif %}
                 {% if rc.status == 'proposal' %}
                     {% if txn.amount|abs > owner_limit and not is_owner %}
                     <span class="confidence">⚠️ Above {{ owner_limit }}: only the account owner can accept this.</span>

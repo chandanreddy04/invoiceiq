@@ -2209,3 +2209,91 @@ def test_the_dashboard_shows_a_bookkeeper_no_backup_controls(client):
     _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
     page = client.get("/web/dashboard").text
     assert "Download a backup" not in page and "no backup has ever" not in page
+
+
+# --- On-account credit (overpayments and deposits) --------------------------------
+
+def _seed_overpayment(client, memo="ACME CORPORATION INV-11001"):
+    from app.models.models import Organization
+    from scripts.resolver_scenarios import Ledger
+    db = client.session_factory()
+    ledger = Ledger(db, org=db.get(Organization, 1))
+    acme = ledger.customer("Acme Corporation")
+    ledger.invoice("INV-11001", acme, "400.00")
+    txn_id = ledger.bank("450.00", memo).id
+    ids = (acme.id, txn_id)
+    db.close()
+    return ids
+
+
+def test_an_overpayment_can_be_kept_on_account_from_the_reconciliation_page(client):
+    from app.models.models import AuditLog, OnAccountCredit, Payment
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    customer_id, txn_id = _seed_overpayment(client)
+
+    page = client.get("/web/reconciliation").text
+    assert "overpayment" in page and f"/web/reconciliation/{txn_id}/keep-on-account" in page
+
+    resp = client.post(f"/web/reconciliation/{txn_id}/keep-on-account", follow_redirects=False)
+    assert resp.headers["location"].endswith("msg=kept_on_account")
+    db = client.session_factory()
+    assert [p.amount for p in db.query(Payment)] == [400] and db.query(OnAccountCredit).one().amount == 50
+    assert db.query(AuditLog).filter(AuditLog.action == "keep_on_account", AuditLog.entity_id == txn_id).count() == 1
+    db.close()
+
+    party_page = client.get(f"/web/customers/{customer_id}").text
+    assert "On-account credit" in party_page and "50.00 USD" in party_page
+
+
+def test_the_credit_is_applied_from_the_invoice_page_and_misuse_is_refused(client):
+    from app.models.models import OnAccountCredit, Payment
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    customer_id, txn_id = _seed_overpayment(client)
+    client.get("/web/reconciliation")
+    client.post(f"/web/reconciliation/{txn_id}/keep-on-account")
+
+    db = client.session_factory()
+    from scripts.resolver_scenarios import Ledger
+    from app.models.models import Customer, Organization
+    ledger = Ledger(db, org=db.get(Organization, 1))
+    new_invoice = ledger.invoice("INV-NEXT", db.get(Customer, customer_id), "80.00")
+    credit_id, new_id = db.query(OnAccountCredit).one().id, new_invoice.id
+    db.close()
+
+    page = client.get(f"/web/invoices/{new_id}").text
+    assert "On-account credit" in page and "50.00 USD available" in page
+
+    too_much = client.post(f"/web/invoices/{new_id}/apply-credit", data={"credit_id": credit_id, "amount": "60.00"}, follow_redirects=False)
+    assert too_much.headers["location"].endswith("credit=invalid")
+    assert "Nothing was applied" in client.get(too_much.headers["location"]).text
+
+    ok = client.post(f"/web/invoices/{new_id}/apply-credit", data={"credit_id": credit_id, "amount": "50.00"}, follow_redirects=False)
+    assert ok.headers["location"].endswith("credit=applied")
+    assert "on-account credit was used" in client.get(ok.headers["location"]).text
+    db = client.session_factory()
+    assert sorted(p.method for p in db.query(Payment)) == ["bank_transfer", "on_account_credit"]
+    db.close()
+
+
+def test_only_the_owner_can_record_a_refund_of_credit(client):
+    from app.models.models import OnAccountCredit
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    customer_id, txn_id = _seed_overpayment(client)
+    client.get("/web/reconciliation")
+    client.post(f"/web/reconciliation/{txn_id}/keep-on-account")
+    db = client.session_factory()
+    credit_id = db.query(OnAccountCredit).one().id
+    db.close()
+
+    assert "Record refund" in client.get(f"/web/customers/{customer_id}").text
+    client.post(f"/web/credits/{credit_id}/refund", data={"amount": "20.00"})
+    db = client.session_factory()
+    assert db.query(OnAccountCredit).one().refunded_amount == 20
+    db.close()
+
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert "Record refund" not in client.get(f"/web/customers/{customer_id}").text
+    assert client.post(f"/web/credits/{credit_id}/refund", data={"amount": "5.00"}).status_code == 403
+    db = client.session_factory()
+    assert db.query(OnAccountCredit).one().refunded_amount == 20
+    db.close()
