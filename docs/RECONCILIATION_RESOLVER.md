@@ -100,26 +100,19 @@ ground truth (400), against the old Reconciliation + Cash Application pipeline:
   evidence the Resolver gets 24 right, 0 wrong-confident, and misses only the 4
   where the memo describes the job in *different words* (synonyms).
 
-Reproduce: `python scripts/evaluate_resolver.py` and
-`python scripts/evaluate_resolver_agent.py --arms scripted items`.
+Reproduce: `python scripts/evaluate_resolver.py` (the scoreboard against the older agents); the
+generated line-item cases are checked by `tests/test_resolver_semantic_cases.py`.
 
-## The model-driven loop (not in the page scan)
+## A model-driven loop was tried, measured, and removed
 
-`app/agents/reconciliation_resolver_agent.py` lets a model choose the next
-read-only lookup for cases plain code leaves for review, behind a safety gate
-(grounded invoices, invariants, duplicate/refund veto, verbatim quotes, quote tied
-to the chosen invoice's own record) and hard stop rules (steps, time, repeated
-lookup, unusable output, model unreachable - all end in "needs a person").
-It is tested without a model (`tests/test_reconciliation_resolver_agent.py`) and
-measured with real models by `scripts/evaluate_resolver_agent.py`.
-
-It is deliberately **not** called from the page scan or the Accept path. The
-evaluation found that one plain-code signal (line-item word overlap) already does
-what the gate lets the model prove, so the only room left for a model is the
-synonym cases - and taking that room means relaxing the relevance rule, which
-trades missed cases for confident mistakes. Do not enable it for real use until the
-evaluation in `scripts/evaluate_resolver_agent.py` shows it beating the plain-code
-arm with no wrong-confident proposals, on a model you intend to deploy.
+A loop in which a model chose its own next lookup (list open invoices, find invoices the
+memo cites, compare line items, ...) and finished with *propose* or *escalate* was built
+for the cases plain code leaves for review, behind a safety gate: only allocations the
+arithmetic already supports, grounded invoice numbers, the invariants, a duplicate/refund
+veto, quotes that must appear verbatim, and a quote tying the memo to the chosen invoice's
+own record in words no rival shares. It had hard stop rules (steps, time, repeated lookup,
+unusable output, model unreachable - all ending in "needs a person"), was tested without a
+model, and was measured with a real one. It never ran in the app.
 
 **Measured (phi3.5, local CPU, 28 cases plain amount/name matching cannot settle):**
 
@@ -129,12 +122,22 @@ arm with no wrong-confident proposals, on a model you intend to deploy.
 | Model loop, production gate | 12 | 16 | 0 | 71 s |
 | Model loop, relevance rule off | 10 | 12 | 6 | 64 s |
 
-The model was strictly worse than plain code. With the relevance rule off it also
-made 6 confident wrong proposals, including two that picked the invoice whose line
-item contained injected instructions. Verdict: the loop stays out of the app. It is
-kept as an evaluation harness only; revisit with a stronger model, and only if it
+The model was strictly worse than plain code. The one signal its gate could verify
+(memo words that appear in one invoice's line items and in no rival's) is something plain
+code can compute directly, so it moved into the scripted resolver. The only room left for a
+model was the four *synonym* cases ("bridal gateau" for "wedding cake"), and reaching them
+meant relaxing the relevance rule - which produced 6 confident wrong proposals, two of them
+picking the invoice whose line item contained injected instructions. (One small local model,
+one run per case: this shows the design leaves a model little room, not that no model could
+ever help.)
+
+**Removed because** nothing in the app used it, it lost to plain code, and ~1,200 lines of
+unused code made the review bigger and invited someone to switch it on. The latest commit that
+still contains it is `0b075d7`: restore with
+`git show 0b075d7:app/agents/reconciliation_resolver_agent.py` (and its test
+`tests/test_reconciliation_resolver_agent.py`, and the evaluation harness
+`scripts/evaluate_resolver_agent.py`). Revisit only with a stronger model, and only if it
 beats the plain-code arm with zero wrong-confident proposals.
-(A third, larger model was not tried - local CPU runs were 50-110 s per case.)
 
 ## Settings (`.env`)
 
@@ -144,7 +147,6 @@ beats the plain-code arm with zero wrong-confident proposals.
 | `RESOLVER_OWNER_APPROVAL_ABOVE` | 5000.00 | above this, only an owner may Accept |
 | `RESOLVER_WRITEOFF_MIN_SCORE` | 0.60 | how sure the resolver must be which invoice a short payment belongs to before an owner is offered a write-off |
 | `RESOLVER_SCAN_LIMIT` | 100 | newest unmatched transactions resolved per page load |
-| `RESOLVER_AGENT_MAX_STEPS` / `_MAX_SECONDS` | 6 / 90 | budgets for the model loop |
 
 ## Known limits
 

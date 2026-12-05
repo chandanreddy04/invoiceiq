@@ -346,8 +346,8 @@ def test_stress_the_resolver_is_read_only_and_rarely_confidently_wrong():
 
 @pytest.mark.parametrize("scenario", SEMANTIC_SCENARIOS, ids=lambda s: s.name)
 def test_semantic_scenarios_are_beyond_amount_and_name_matching(scenario):
-    """These exist to test line-item evidence and the model: with line-item
-    evidence off, plain code must leave every one for review."""
+    """These exist to test line-item evidence: with it off, amount and name
+    matching alone must leave every one for review."""
     db = fresh_session()
     try:
         ledger = Ledger(db)

@@ -15,9 +15,8 @@ Two rules shape everything here:
    that moves money for splits and part-payments, which re-checks every
    line against the current remaining balance before writing anything.
 
-Only SCRIPTED answers are stored and accepted here. The model-driven loop
-(app/agents/reconciliation_resolver_agent.py) is not part of the page scan
-- see docs/RECONCILIATION_RESOLVER.md for why.
+Every stored answer is SCRIPTED - plain code, no model. (A model-driven loop
+was tried, measured and removed; see docs/RECONCILIATION_RESOLVER.md.)
 """
 
 import json

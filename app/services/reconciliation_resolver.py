@@ -10,10 +10,10 @@ PROPOSAL (one explanation clearly ahead, applicable as-is) or NEEDS REVIEW
 (ambiguous, unexplained, or needing a decision only a person can make),
 with every alternative and the steps taken.
 
-Why a baseline with no model: it measures how far plain code gets on the
-same scenarios (scripts/resolver_scenarios.py) BEFORE a model is allowed
-to choose the next lookup. The model is only worth adding if it beats this
-on the cases this leaves unresolved.
+Why no model: a loop in which a model chose the next lookup was built and
+measured against this code on the cases it leaves unresolved, and was worse
+(fewer solved, and confident wrong proposals once its safety rule was relaxed).
+It was removed; the numbers are in docs/RECONCILIATION_RESOLVER.md.
 
 Read-only by construction: nothing here writes a Payment, changes an
 invoice, or touches the approval queue. Turning a proposal into payments
@@ -151,8 +151,6 @@ class Resolution:
     alternatives: list[Candidate]
     reason: str
     steps: list[Step]
-    candidates: list[Candidate] = field(default_factory=list)   # every candidate, ranked (best first)
-    ctx: "_Ctx | None" = None                                   # what the lookups returned, for the agent loop
 
 
 @dataclass
@@ -175,7 +173,7 @@ def check_invariants(
     hypothesis: Hypothesis, open_by_id: dict,
 ) -> list[str]:
     """The "laws of physics" for a resolution, independent of how it was
-    produced - a scripted candidate today, a model's proposal in step 3.
+    produced.
     Returns the violations (empty = the arithmetic and the ledger agree)."""
     problems: list[str] = []
     seen: set = set()
@@ -545,7 +543,7 @@ def resolve_transaction(db: Session, org_id: int, txn: BankTransaction, use_item
         else:
             status, reason = "proposal", f"Apply: {_describe(best)} (score {best.score:.2f})."
 
-    return Resolution(txn.id, status, best, others[:3], reason, steps, candidates=ranked, ctx=ctx)
+    return Resolution(txn.id, status, best, others[:3], reason, steps)
 
 
 def resolve_unmatched(db: Session, org_id: int) -> list[Resolution]:

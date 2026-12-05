@@ -392,9 +392,10 @@ SCENARIOS: list[Scenario] = [
 # ----------------------------------------------------------------- semantic
 # Cases plain arithmetic-and-names code CANNOT settle, but where a person
 # reading the memo against what each invoice was FOR could: the words in the
-# memo match one invoice's line items. They are the model's test (step 3/4);
-# the scripted resolver is expected to leave every one of them for review.
-# Some are traps where the right call is still "a person decides".
+# memo match one invoice's line items. With line-item evidence OFF the scripted
+# resolver leaves every one of them for review; with it on (the default) it
+# settles the ones that really are settled by the words, and still escalates the
+# traps where the right call is "a person decides".
 def _sem_item_picks_between_same_amount(L: Ledger):
     acme = L.customer("Acme Corporation")
     L.invoice("INV-S101", acme, "300.00", items=("Wedding cake order",))
