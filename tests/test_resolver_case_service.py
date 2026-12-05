@@ -203,3 +203,36 @@ class TestAccept:
         ledger.db.commit()
         out = svc.accept_case(ledger.db, ledger.org.id, txn, True)
         assert not out.ok and payments(ledger) == []
+
+
+# ------------------------------------------------- the older agent's suggestions
+class TestDisagreeingAllocations:
+    def run_both_agents(self, ledger):
+        from app.agents import cash_application_agent
+        for txn in ledger.db.query(BankTransaction).all():
+            cash_application_agent.propose_allocation(ledger.db, ledger.org.id, txn)
+        ledger.db.commit()
+        svc.run_resolver_scan(ledger.db, ledger.org.id)
+        txns = ledger.db.query(BankTransaction).all()
+        return txns, svc.cases_for(ledger.db, [t.id for t in txns])
+
+    def test_an_unsupported_partial_payment_suggestion_is_flagged(self, ledger):
+        """A 300 receipt that fits two 300 invoices exactly; the older agent offers it as a part payment of an unrelated 1000 invoice."""
+        cedar = ledger.customer("Cedar Cafe")
+        ledger.invoice("INV-8001", cedar, "300.00"); ledger.invoice("INV-8002", cedar, "300.00")
+        ledger.invoice("INV-9000", ledger.customer("Birch Bistro"), "1000.00")
+        txn = ledger.bank("300.00", "WIRE 9921")
+        txns, cases = self.run_both_agents(ledger)
+        assert txn.allocations                                     # the older agent did propose something
+        assert svc.disagreeing_allocations(txns, cases) == {txn.id}
+
+    def test_a_suggestion_the_resolver_also_proposes_is_not_flagged(self, ledger):
+        bundle(ledger)
+        txns, cases = self.run_both_agents(ledger)
+        assert txns[0].allocations and svc.disagreeing_allocations(txns, cases) == set()
+
+    def test_a_transaction_with_no_stored_case_is_never_flagged(self, ledger):
+        txn, _, _ = bundle(ledger)
+        from app.agents import cash_application_agent
+        cash_application_agent.propose_allocation(ledger.db, ledger.org.id, txn)
+        assert svc.disagreeing_allocations([txn], {}) == set()

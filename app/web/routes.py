@@ -953,9 +953,11 @@ def web_reconciliation(request: Request, msg: str = "", db: Session = Depends(ge
         .limit(25)
         .all()
     )
+    resolver_cases = resolver_case_service.cases_for(db, [t.id for t in unmatched])
     return templates.TemplateResponse("reconciliation.html", {
         "request": request, "result": result, "cash_app_result": cash_app_result,
-        "resolver_result": resolver_result, "resolver_cases": resolver_case_service.cases_for(db, [t.id for t in unmatched]),
+        "resolver_result": resolver_result, "resolver_cases": resolver_cases,
+        "allocation_disagrees": resolver_case_service.disagreeing_allocations(unmatched, resolver_cases),
         "owner_limit": config.RESOLVER_OWNER_APPROVAL_ABOVE, "is_owner": current_user.role == UserRole.owner,
         "notice": _RESOLVER_NOTICES.get(msg), "unmatched": unmatched, "matched": matched, "current_user": current_user,
     })

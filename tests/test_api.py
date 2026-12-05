@@ -2131,3 +2131,31 @@ def test_a_bookkeeper_gets_no_button_and_a_forged_click_changes_nothing(client):
 def test_writing_off_requires_login(client):
     resp = client.post("/web/reconciliation/1/write-off-gap", follow_redirects=False)
     assert resp.status_code in (302, 303, 307) and "login" in resp.headers["location"]
+
+
+def test_the_page_warns_when_the_older_agents_suggestion_is_not_supported_by_the_resolver(client):
+    """Found by looking at the page: a 300 receipt that fits two 300 invoices exactly was offered, with a one-click
+    button, as a 'partial payment' of an unrelated 1000 invoice - right beside the Resolver saying it could not tell."""
+    from app.models.models import Organization
+    from scripts.resolver_scenarios import Ledger
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    db = client.session_factory()
+    ledger = Ledger(db, org=db.get(Organization, 1))
+    cedar = ledger.customer("Cedar Cafe")
+    ledger.invoice("INV-8001", cedar, "300.00")
+    ledger.invoice("INV-8002", cedar, "300.00")
+    ledger.invoice("INV-9000", ledger.customer("Birch Bistro"), "1000.00")
+    ledger.bank("300.00", "WIRE 9921")
+    db.close()
+
+    html = client.get("/web/reconciliation").text
+
+    assert "The Resolver does not support this suggestion" in html
+    assert "Apply it anyway?" in html                        # the apply button now asks first
+
+
+def test_the_page_does_not_warn_when_both_agree(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    _seed_bundle(client)
+    html = client.get("/web/reconciliation").text
+    assert "Resolver: proposal" in html and "does not support this suggestion" not in html

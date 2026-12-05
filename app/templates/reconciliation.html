@@ -40,6 +40,9 @@
                 <li><a href="/web/invoices/{{ alloc.invoice.id }}">{{ alloc.invoice.invoice_number }}</a> - apply {{ alloc.amount }} {{ txn.currency }} of {{ alloc.invoice.total }} {{ alloc.invoice.currency }}</li>
                 {% endfor %}
             </ul>
+            {% if txn.id in allocation_disagrees %}
+            <div class="confidence" style="color:#8a5a00; margin-top:0.3rem;">⚠️ The Resolver does not support this suggestion - see its reading below before applying.</div>
+            {% endif %}
             {% elif txn.match_confidence == "ambiguous" %}
             <span class="confidence">multiple invoices match this amount - review manually</span>
             {% else %}
@@ -51,7 +54,7 @@
             {% if txn.suggested_invoice %}
             <form method="post" action="/web/reconciliation/{{ txn.id }}/confirm" style="display:inline;"><button type="submit" style="font-size:0.85em;">✅ Confirm</button></form>
             {% elif txn.allocations %}
-            <form method="post" action="/web/reconciliation/{{ txn.id }}/apply-allocation" style="display:inline;"><button type="submit" style="font-size:0.85em;">✅ Apply allocation</button></form>
+            <form method="post" action="/web/reconciliation/{{ txn.id }}/apply-allocation" style="display:inline;"{% if txn.id in allocation_disagrees %} onsubmit="return confirm('The Resolver does not support this suggestion. Apply it anyway?');"{% endif %}><button type="submit" style="font-size:0.85em;">✅ Apply allocation</button></form>
             {% endif %}
             <form method="post" action="/web/reconciliation/{{ txn.id }}/ignore" style="display:inline;"><button type="submit" class="secondary" style="font-size:0.85em;">🚫 Ignore</button></form>
         </td>

@@ -113,6 +113,26 @@ def run_resolver_scan(db: Session, org_id: int) -> dict:
     return {"scanned": len(unmatched), "proposals": proposals, "needs_review": len(unmatched) - proposals}
 
 
+def disagreeing_allocations(transactions: list[BankTransaction], cases: dict[int, dict]) -> set[int]:
+    """Ids of transactions where the Cash Application Agent has a one-click
+    allocation proposal that the Resolver does NOT support: it has no proposal
+    of its own, or it proposes something different. The older agent proposes
+    from amounts alone (a 300 payment as a "partial payment" of an unrelated
+    1000 invoice); the Resolver weighs memo, party and line items. The page
+    warns before applying such a suggestion rather than hiding it - a person
+    may still know better. Transactions with no stored case are not flagged."""
+    flagged = set()
+    for txn in transactions:
+        case = cases.get(txn.id)
+        if not txn.allocations or case is None:
+            continue
+        theirs = {(a.invoice_id, Decimal(a.amount)) for a in txn.allocations}
+        ours = {(a["invoice_id"], Decimal(a["amount"])) for a in case["allocations"]}
+        if case["status"] != "proposal" or theirs != ours:
+            flagged.add(txn.id)
+    return flagged
+
+
 def cases_for(db: Session, txn_ids: list[int]) -> dict[int, dict]:
     if not txn_ids:
         return {}
