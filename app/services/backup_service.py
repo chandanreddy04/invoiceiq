@@ -66,8 +66,8 @@ def _encode(value):
         return str(value)
     if isinstance(value, (datetime, date)):
         return value.isoformat()
-    if isinstance(value, bytes):
-        return base64.b64encode(value).decode("ascii")
+    if isinstance(value, (bytes, bytearray, memoryview)):          # PostgreSQL drivers may hand bytea back as memoryview
+        return base64.b64encode(bytes(value)).decode("ascii")
     raise TypeError(f"Cannot back up a value of type {type(value).__name__}")
 
 
@@ -112,7 +112,7 @@ def create_backup(db: Session):
                 record = {}
                 for name, value in row.items():
                     if table.name == DOCUMENT_TABLE and name == "content":
-                        add(zf, f"documents/{row['filename']}", value)      # the bytes go in as a real file
+                        add(zf, f"documents/{row['filename']}", bytes(value))      # the bytes go in as a real file
                         continue
                     record[name] = _encode(value)
                 rows.append(record)

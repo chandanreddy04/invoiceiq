@@ -10,6 +10,23 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
+    # A real PostgreSQL for the tests marked `postgres` (backup/restore on the
+    # production database engine). Everything else still runs on SQLite.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: invoiceiq_test
+          POSTGRES_PASSWORD: invoiceiq_test
+          POSTGRES_DB: invoiceiq_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U invoiceiq_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -23,4 +40,6 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run fast test suite (no local LLM or browser required)
+        env:
+          POSTGRES_TEST_URL: postgresql://invoiceiq_test:invoiceiq_test@localhost:5432/invoiceiq_test
         run: pytest -m "not llm and not e2e" -v

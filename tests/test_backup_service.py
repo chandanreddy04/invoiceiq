@@ -25,8 +25,13 @@ from scripts.resolver_scenarios import Ledger, fresh_session
 
 
 def populated():
-    """A database with a bit of everything that matters, including a document and a login."""
+    """A fresh SQLite database with a bit of everything that matters."""
     db = fresh_session()
+    return db, populate(db)
+
+
+def populate(db):
+    """Fills any database session with a bit of everything that matters, including a document and a login."""
     ledger = Ledger(db)
     acme = ledger.customer("Acme Corporation")
     inv = ledger.invoice("INV-1", acme, "500.00", paid=(("200.00", date(2026, 6, 1)),), credited="50.00", items=("Flour", "Sugar"))
@@ -37,7 +42,7 @@ def populated():
     inv.source_pdf_filename = db.query(StoredDocument).one().filename
     db.add(User(organization_id=ledger.org.id, email="owner@example.com", password_hash=hash_password("secret-pass-1"), role=UserRole.owner))
     db.commit()
-    return db, ledger
+    return ledger
 
 
 def empty_engine():
