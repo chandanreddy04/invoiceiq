@@ -48,6 +48,17 @@ def on_startup() -> None:
     except Exception:
         logger.exception("Demo data auto-seed failed - app will still start, but may have no login users")
 
+    # Documents the old upload code left on disk become durable too. Never blocks startup.
+    try:
+        from app.services import document_service
+        db = SessionLocal()
+        try:
+            document_service.import_legacy_uploads(db)
+        finally:
+            db.close()
+    except Exception:
+        logger.exception("Importing legacy uploads failed - existing files stay on disk, app still starts")
+
     logger.info("%s started (env=%s)", APP_NAME, APP_ENV)
 
 

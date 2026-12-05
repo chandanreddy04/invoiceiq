@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from app.core.config import APP_BASE_URL
 from app.models.models import Invoice, Communication, InvoiceDirection, ApprovalRequest
 from app.schemas.communication import DraftedReminder
+from app.services import balance_service
 from app.services.llm_client import chat
 
 logger = logging.getLogger(__name__)
@@ -105,10 +106,13 @@ def draft_reminder(db: Session, invoice: Invoice) -> Communication | None:
 
     purpose, instructions = _situation_for(invoice)
     pay_link = _pay_link(db, invoice)
+    # A reminder asks for what is still OWED, not the original invoice total.
+    owed = balance_service.balance_due(invoice)
     if pay_link:
         instructions += f" Include this link so they can view and pay online: {pay_link}"
     prompt = (
-        f"Write {purpose} for invoice #{invoice.invoice_number}, amount {invoice.total} {invoice.currency}, "
+        f"Write {purpose} for invoice #{invoice.invoice_number}, amount still owed {owed} {invoice.currency}"
+        f"{f' (of an original {invoice.total})' if owed != invoice.total else ''}, "
         f"due date {invoice.due_date}, addressed to {party.name}.\n\n{instructions}\n\n"
         "Keep it under 120 words. Sign off as 'Maple Street Bakery Supply Co.'"
     )
@@ -133,7 +137,8 @@ def draft_reminder(db: Session, invoice: Invoice) -> Communication | None:
             subject=f"[Template - LLM unavailable] {purpose.capitalize()} - Invoice #{invoice.invoice_number}",
             body=(
                 f"Dear {party.name},\n\n"
-                f"This is regarding invoice #{invoice.invoice_number} for {invoice.total} {invoice.currency}, "
+                f"This is regarding invoice #{invoice.invoice_number}, {owed} {invoice.currency} still owed"
+                f"{f' (of an original {invoice.total})' if owed != invoice.total else ''}, "
                 f"due {invoice.due_date}.\n\n{instructions}"
                 + (f"\n\nView and pay online: {pay_link}" if pay_link else "") +
                 "\n\n(This message was generated from a template because the AI drafting service was "

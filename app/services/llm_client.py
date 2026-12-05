@@ -206,7 +206,11 @@ def is_available() -> bool:
     outage within a few minutes, not instantly - an acceptable tradeoff
     for a field that was already documented as "reported, not fatal"."""
     now = time.monotonic()
-    if now - _availability_cache["checked_at"] < _AVAILABILITY_CACHE_TTL_SECONDS:
+    # "Never checked" is result None, not checked_at == 0.0: time.monotonic()
+    # counts from machine boot, so on a freshly started CI runner or container
+    # (uptime under the TTL) `now - 0.0 < TTL` was true and the first call
+    # returned the empty cache - None, i.e. "unavailable" - without checking.
+    if _availability_cache["result"] is not None and now - _availability_cache["checked_at"] < _AVAILABILITY_CACHE_TTL_SECONDS:
         return _availability_cache["result"]
 
     result = _check_availability_now()

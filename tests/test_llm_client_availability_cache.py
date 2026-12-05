@@ -62,3 +62,13 @@ def test_is_available_caches_false_result_too(monkeypatch):
     assert llm_client.is_available() is False
     assert llm_client.is_available() is False
     assert call_count["n"] == 1
+
+
+def test_the_first_call_checks_even_when_the_machine_just_booted(monkeypatch):
+    """time.monotonic() counts from boot: on a fresh CI runner it is small, and an empty cache
+    (checked_at 0.0) used to look 'recently checked' and be returned as None without any check."""
+    llm_client._availability_cache["result"] = None
+    llm_client._availability_cache["checked_at"] = 0.0
+    monkeypatch.setattr(llm_client.time, "monotonic", lambda: 12.0)          # 12 seconds of uptime
+    monkeypatch.setattr(llm_client, "_check_availability_now", lambda: True)
+    assert llm_client.is_available() is True

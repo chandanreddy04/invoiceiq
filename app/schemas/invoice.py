@@ -45,7 +45,9 @@ class InvoiceCreate(BaseModel):
     currency: str = Field(default="USD", min_length=3, max_length=3)
     payment_terms: str = "Net 30"
     items: list[InvoiceItemCreate]
-    source_pdf_filename: str | None = None  # set only by the Upload flow - never client-supplied elsewhere
+    # Set only by the Upload flow. Validated against the generated-name pattern so a client can
+    # never point an invoice at an arbitrary server path (see document_service).
+    source_pdf_filename: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}\.(pdf|jpg|jpeg|png)$")
 
 
 class InvoiceUpdate(BaseModel):

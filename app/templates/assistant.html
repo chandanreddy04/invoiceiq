@@ -19,7 +19,21 @@
 <div class="flash success" style="margin-top:1.5rem;">
     <strong>You asked:</strong> {{ result.question }}
 </div>
+{% if result.status in ("fallback", "error", "unclear") %}
+<div class="flash error" role="alert" style="background:#f8d7da;color:#721c24;">
+    <strong>⚠️ {{ {"fallback": "This is NOT an answer to your question.", "error": "The assistant could not answer.", "unclear": "I couldn't tell what you meant."}[result.status] }}</strong>
+    {% for n in result.notes %}<br>{{ n }}{% endfor %}
+</div>
+{% elif result.status == "adjusted" %}
+<div class="flash" style="background:#fff3cd;color:#856404;">
+    <strong>ℹ️ I adjusted how I read your question:</strong>
+    <ul style="margin:0.25rem 0 0 1.1rem;">{% for n in result.notes %}<li>{{ n }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
 <pre style="white-space: pre-wrap; background:#f7f7f7; padding: 1rem;">{{ result.answer }}</pre>
+{% if result.interpretation %}
+<p class="confidence"><strong>How I read it:</strong> {{ result.interpretation|join(" · ") }}</p>
+{% endif %}
 <details>
     <summary>Parsed filters (what the LLM extracted from your question)</summary>
     <pre style="background:#f7f7f7; padding: 1rem;">{{ result.intent }}</pre>

@@ -16,6 +16,7 @@ import json
 import logging
 import mimetypes
 import uuid
+from pathlib import Path
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
@@ -24,17 +25,18 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Stre
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
+from app.core import config
 from app.core.config import UPLOAD_DIR, MAX_UPLOAD_SIZE_BYTES, MAX_UPLOAD_SIZE_MB, GROQ_API_KEY
 from app.utils.time import utcnow_naive
 from app.database.session import get_db
 from app.models.models import (
     Invoice, Customer, Vendor, InvoiceDirection, PaymentStatus, InvoiceStatus,
     FraudFlag, AgentLog, Communication, ApprovalRequest, User, AuditLog, CreditNote, BankTransaction,
-    SuggestedAllocation,
+    SuggestedAllocation, UserRole, OnAccountCredit,
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
-from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service
+from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service, payment_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services.validation_service import InvoiceValidationError
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
@@ -190,7 +192,37 @@ def web_logout():
 @router.get("/dashboard", response_class=HTMLResponse)
 def web_dashboard(request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     stats = invoice_tools.get_dashboard_stats(db, DEFAULT_ORG_ID)
-    return templates.TemplateResponse("dashboard.html", {"request": request, "stats": stats, "current_user": current_user})
+    is_owner = current_user.role == UserRole.owner
+    backup = backup_service.backup_status(db) if is_owner else None
+    disputes = payment_service.open_disputes(db) if is_owner else []
+    return templates.TemplateResponse("dashboard.html", {
+        "request": request, "stats": stats, "backup": backup, "disputes": disputes, "current_user": current_user,
+    })
+
+
+@router.post("/backup/download")
+def web_download_backup(db: Session = Depends(get_db), current_user: User = Depends(require_owner)):
+    """Owner-only: the whole database plus every stored document, as one ZIP
+    (see backup_service for what it holds and why it is sensitive). A POST,
+    not a link, so a prefetching browser or a pasted URL can never trigger
+    an export. Each download is audit-logged and is what the Dashboard's
+    "last backup" reads."""
+    archive = backup_service.create_backup(db)
+    size = archive.seek(0, 2)
+    archive.seek(0)
+    backup_service.record_backup(db, current_user.email, size)
+
+    def chunks():
+        try:
+            while block := archive.read(1024 * 1024):
+                yield block
+        finally:
+            archive.close()
+
+    stamp = utcnow_naive().strftime("%Y-%m-%d-%H%M")
+    return StreamingResponse(chunks(), media_type="application/zip", headers={
+        "Content-Disposition": f'attachment; filename="invoiceiq-backup-{stamp}.zip"', "Content-Length": str(size),
+    })
 
 
 # --- Invoices --------------------------------------------------------------
@@ -391,12 +423,14 @@ async def web_new_invoice_upload(
     if len(file_bytes) > MAX_UPLOAD_SIZE_BYTES:
         return _blank_form_with_error(f"File is larger than the {MAX_UPLOAD_SIZE_MB}MB limit.")
 
-    # Save the original upload under a generated name - never the
+    # Keep the original upload, under a generated name - never the
     # client-supplied filename, which closes off path traversal
     # (e.g. "../../etc/passwd.pdf") entirely rather than trying to
-    # sanitize it.
-    saved_path = UPLOAD_DIR / f"{uuid.uuid4().hex}{ext}"
-    saved_path.write_bytes(file_bytes)
+    # sanitize it. It is stored in the DATABASE so it survives a redeploy
+    # (see document_service); documents abandoned before an invoice was
+    # created are cleared out after a grace period.
+    saved_name = document_service.save_document(db, DEFAULT_ORG_ID, file_bytes, ext)
+    document_service.purge_orphans(db)
 
     raw_text = ""
     image_bytes = None
@@ -404,13 +438,13 @@ async def web_new_invoice_upload(
         try:
             raw_text = extraction_service.extract_text_from_pdf(file_bytes)
         except Exception:
-            logger.exception("Failed to read PDF %s", saved_path)
+            logger.exception("Failed to read PDF %s", saved_name)
             return _blank_form_with_error("Could not read this PDF - it may be corrupted or password-protected.")
         if not extraction_service.has_extractable_text(raw_text):
             try:
                 image_bytes = extraction_service.render_pdf_page_to_image(file_bytes)
             except Exception:
-                logger.exception("Failed to render scanned PDF page %s", saved_path)
+                logger.exception("Failed to render scanned PDF page %s", saved_name)
                 return _blank_form_with_error("Could not read this PDF - it has no text layer, and the page itself couldn't be rendered as an image either.")
     else:
         image_bytes = file_bytes
@@ -497,7 +531,7 @@ async def web_new_invoice_upload(
         "raw_text": raw_text if extracted["method"] != "llm_vision" else None,
         "matched_vendor_id": matched_vendor_id,
         "matched_by": matched_by,
-        "saved_pdf_filename": saved_path.name,
+        "saved_pdf_filename": saved_name,
         "llm_backend_label": _llm_vision_backend_label() if extracted["method"] == "llm_vision" else _llm_backend_label(),
     }
 
@@ -613,7 +647,7 @@ async def web_create_invoice(request: Request, db: Session = Depends(get_db), cu
 
 
 @router.get("/invoices/{invoice_id}", response_class=HTMLResponse)
-def web_view_invoice(invoice_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+def web_view_invoice(invoice_id: int, request: Request, credit: str = "", db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     invoice = invoice_service.get_invoice(db, invoice_id)
     if invoice is None:
         # Real bug found live: this route used to fall through and try to
@@ -637,10 +671,12 @@ def web_view_invoice(invoice_id: int, request: Request, db: Session = Depends(ge
     credit_notes = credit_note_service.get_credit_notes_for_invoice(db, invoice_id) if invoice else []
     remaining_creditable = credit_note_service.remaining_creditable(db, invoice) if invoice else None
     paid_total = credit_note_service.total_paid(db, invoice_id) if invoice else None
+    usable_credits = on_account_service.available_for_invoice(db, invoice) if remaining_creditable else []
     return templates.TemplateResponse(
         "invoice_form.html",
         {
             "request": request, "invoice": invoice, "vendors": vendors, "customers": customers,
+            "usable_credits": usable_credits, "credit_notice": _CREDIT_NOTICES.get(credit),
             "values": {}, "line_items": None, "extraction": None,
             "form_action": f"/web/invoices/{invoice_id}", "fraud_flag": fraud_flag, "comms": comms,
             "credit_notes": credit_notes, "remaining_creditable": remaining_creditable, "paid_total": paid_total,
@@ -927,7 +963,7 @@ def web_stream_collections_narration(db: Session = Depends(get_db), current_user
 
 
 @router.get("/reconciliation", response_class=HTMLResponse)
-def web_reconciliation(request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+def web_reconciliation(request: Request, msg: str = "", db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     """Re-runs the (fast, deterministic, no-LLM) matching pass every time
     this page loads - a newly created invoice might now make a
     previously-unmatched transaction an unambiguous match. See
@@ -935,6 +971,7 @@ def web_reconciliation(request: Request, db: Session = Depends(get_db), current_
     page view but the LLM explanation below never is."""
     result = orchestrator.run_reconciliation_scan(db, DEFAULT_ORG_ID)
     cash_app_result = orchestrator.run_cash_application_scan(db, DEFAULT_ORG_ID)
+    resolver_result = orchestrator.run_resolver_scan(db, DEFAULT_ORG_ID)
     unmatched = (
         db.query(BankTransaction)
         .filter(BankTransaction.organization_id == DEFAULT_ORG_ID, BankTransaction.status == "unmatched")
@@ -948,35 +985,57 @@ def web_reconciliation(request: Request, db: Session = Depends(get_db), current_
         .limit(25)
         .all()
     )
+    resolver_cases = resolver_case_service.cases_for(db, [t.id for t in unmatched])
     return templates.TemplateResponse("reconciliation.html", {
         "request": request, "result": result, "cash_app_result": cash_app_result,
-        "unmatched": unmatched, "matched": matched, "current_user": current_user,
+        "resolver_result": resolver_result, "resolver_cases": resolver_cases,
+        "allocation_disagrees": resolver_case_service.disagreeing_allocations(unmatched, resolver_cases),
+        "owner_limit": config.RESOLVER_OWNER_APPROVAL_ABOVE, "is_owner": current_user.role == UserRole.owner,
+        "notice": _RESOLVER_NOTICES.get(msg), "unmatched": unmatched, "matched": matched, "current_user": current_user,
     })
+
+
+# What a person is told after clicking "Accept" on a resolver proposal.
+# Keyed by a fixed code (never echoed from the URL), so the query string
+# cannot be used to put arbitrary text on the page.
+_RESOLVER_NOTICES = {
+    "accepted": ("success", "Applied. The payment(s) were recorded against the invoice(s)."),
+    "changed": ("", "Nothing was applied: the ledger changed since this proposal was made, so it was re-checked and is shown again below."),
+    "stale": ("", "Nothing was applied: an invoice no longer owes that amount (it may have been paid, credited or rejected). The page now shows the current picture."),
+    "needs_owner": ("", "Nothing was applied: this amount is above the owner-approval limit. Ask the account owner to accept it."),
+    "no_proposal": ("", "There is no proposal to accept for that transaction."),
+    "written_off": ("success", "Done. The payment was applied and the short amount was written off with a credit note; the invoice is now paid."),
+    "no_writeoff": ("", "There is no write-off to make for that transaction."),
+    "kept_on_account": ("success", "Done. The invoice was paid what it owed and the rest is now held on account for the payer - see their customer or vendor page."),
+    "no_onaccount": ("", "There is nothing to keep on account for that transaction."),
+    "onaccount_needs_owner": ("", "Nothing was recorded: this amount is above the owner-approval limit. Ask the account owner to do it."),
+    "onaccount_changed": ("", "Nothing was recorded: the ledger changed since this was offered, so it was re-checked and is shown again below."),
+    "onaccount_stale": ("", "Nothing was recorded: the invoice no longer owes what it did (it may have been paid, credited or rejected)."),
+    "writeoff_needs_owner": ("", "Nothing was written off: only the account owner can write off a short payment."),
+    "writeoff_changed": ("", "Nothing was written off: the ledger changed since this was offered, so it was re-checked and is shown again below."),
+    "writeoff_stale": ("", "Nothing was written off or applied: the invoice no longer owes what it did (it may have been paid, credited or rejected)."),
+    "not_open": ("", "That transaction is no longer waiting for review."),
+}
 
 
 @router.post("/reconciliation/upload")
 async def web_reconciliation_upload(file: UploadFile = File(...), db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     """CSV columns: date (YYYY-MM-DD), description, amount (signed -
     negative = money out/settles a vendor bill, positive = money
-    in/settles a customer invoice). Malformed rows are skipped rather
-    than failing the whole import, same "degrade, don't block" pattern
-    as the PDF-upload regex fallback elsewhere in this app."""
+    in/settles a customer invoice), and an optional currency (default
+    USD). Malformed rows are skipped rather than failing the whole
+    import, and rows already imported are not duplicated - see
+    bank_import_service for the rules."""
     content = (await file.read()).decode("utf-8-sig")
-    reader = csv.DictReader(io.StringIO(content))
-    created = 0
-    for row in reader:
-        try:
-            db.add(BankTransaction(
-                organization_id=DEFAULT_ORG_ID,
-                transaction_date=date.fromisoformat((row.get("date") or "").strip()),
-                description=(row.get("description") or "").strip() or "(no description)",
-                amount=Decimal((row.get("amount") or "").strip()),
-            ))
-            created += 1
-        except (KeyError, ValueError, InvalidOperation):
-            continue
-    db.commit()
-    _audit(db, "bank_transaction", 0, "upload", current_user.email, {"rows_created": created})
+    result = bank_import_service.import_bank_csv(db, DEFAULT_ORG_ID, content)
+    _audit(
+        db, "bank_transaction", 0, "upload", current_user.email,
+        {
+            "rows_created": result.created,
+            "rows_skipped_duplicate": result.skipped_duplicate,
+            "rows_skipped_invalid": result.skipped_invalid,
+        },
+    )
     orchestrator.run_reconciliation_scan(db, DEFAULT_ORG_ID)
     return RedirectResponse("/web/reconciliation", status_code=303)
 
@@ -1020,10 +1079,68 @@ def web_reconciliation_apply_allocation(txn_id: int, db: Session = Depends(get_d
     txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
     if txn is not None and txn.status == "unmatched" and txn.allocations:
         invoice_ids = [a.invoice_id for a in txn.allocations]
-        cash_application_agent.apply_allocation(db, txn)
+        applied = cash_application_agent.apply_allocation(db, txn)
         db.commit()
-        _audit(db, "bank_transaction", txn_id, "apply_allocation", current_user.email, {"invoice_ids": invoice_ids})
+        _audit(
+            db, "bank_transaction", txn_id,
+            "apply_allocation" if applied else "apply_allocation_stale",
+            current_user.email, {"invoice_ids": invoice_ids},
+        )
     return RedirectResponse("/web/reconciliation", status_code=303)
+
+
+@router.post("/reconciliation/{txn_id}/accept-resolution")
+def web_reconciliation_accept_resolution(txn_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+    """The human click that turns a resolver PROPOSAL into payments. The
+    answer is re-derived from the current ledger first and refused if it
+    changed; amounts above RESOLVER_OWNER_APPROVAL_ABOVE need an owner.
+    See resolver_case_service.accept_case()."""
+    txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
+    if txn is None:
+        return RedirectResponse("/web/reconciliation", status_code=303)
+    outcome = resolver_case_service.accept_case(db, DEFAULT_ORG_ID, txn, is_owner=current_user.role == UserRole.owner)
+    _audit(
+        db, "bank_transaction", txn_id, "accept_resolution" if outcome.ok else f"accept_resolution_refused_{outcome.code}",
+        current_user.email, {"invoice_ids": list(outcome.invoice_ids)} if outcome.ok else None,
+    )
+    return RedirectResponse(f"/web/reconciliation?msg={outcome.code}", status_code=303)
+
+
+@router.post("/reconciliation/{txn_id}/write-off-gap")
+def web_reconciliation_write_off_gap(txn_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+    """Owner-only. Applies a short payment and writes the small gap off with a
+    credit note, in one all-or-nothing step. See resolver_case_service.write_off_gap()."""
+    txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
+    if txn is None:
+        return RedirectResponse("/web/reconciliation", status_code=303)
+    outcome = resolver_case_service.write_off_gap(
+        db, DEFAULT_ORG_ID, txn, user_email=current_user.email, is_owner=current_user.role == UserRole.owner,
+    )
+    _audit(
+        db, "bank_transaction", txn_id, "write_off_gap" if outcome.ok else f"write_off_gap_refused_{outcome.code}",
+        current_user.email, {"invoice_ids": list(outcome.invoice_ids)} if outcome.ok else None,
+    )
+    code = f"writeoff_{outcome.code}" if outcome.code in ("needs_owner", "changed", "stale") else outcome.code
+    return RedirectResponse(f"/web/reconciliation?msg={code}", status_code=303)
+
+
+@router.post("/reconciliation/{txn_id}/keep-on-account")
+def web_reconciliation_keep_on_account(txn_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+    """Applies what an invoice owes and holds the excess (or, with no invoice entered yet,
+    the whole payment) on account for the payer - all or nothing. Over the owner-approval
+    limit it needs an owner. See resolver_case_service.keep_on_account()."""
+    txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
+    if txn is None:
+        return RedirectResponse("/web/reconciliation", status_code=303)
+    outcome = resolver_case_service.keep_on_account(
+        db, DEFAULT_ORG_ID, txn, user_email=current_user.email, is_owner=current_user.role == UserRole.owner,
+    )
+    _audit(
+        db, "bank_transaction", txn_id, "keep_on_account" if outcome.ok else f"keep_on_account_refused_{outcome.code}",
+        current_user.email, {"invoice_ids": list(outcome.invoice_ids)} if outcome.ok else None,
+    )
+    code = f"onaccount_{outcome.code}" if outcome.code in ("needs_owner", "changed", "stale") else outcome.code
+    return RedirectResponse(f"/web/reconciliation?msg={code}", status_code=303)
 
 
 @router.post("/reconciliation/{txn_id}/ignore")
@@ -1192,6 +1309,7 @@ def web_vendor_detail(vendor_id: int, request: Request, db: Session = Depends(ge
     return templates.TemplateResponse("vendor_detail.html", {
         "request": request, "vendor": vendor, "invoices": invoices, "total_billed": total_billed,
         "risky_count": len(risky), "current_user": current_user,
+        "credits": _credit_rows(db, vendor_id=vendor_id), "is_owner": current_user.role == UserRole.owner,
     })
 
 
@@ -1232,6 +1350,14 @@ async def web_create_customer(request: Request, db: Session = Depends(get_db), c
     return RedirectResponse("/web/customers", status_code=303)
 
 
+def _credit_rows(db: Session, customer_id: int | None = None, vendor_id: int | None = None) -> list[dict]:
+    """A party's on-account credits for display: the credit and what is still available of it."""
+    return [
+        {"credit": c, "available": on_account_service.available(db, c)}
+        for c in on_account_service.credits_for_party(db, DEFAULT_ORG_ID, customer_id=customer_id, vendor_id=vendor_id)
+    ]
+
+
 @router.get("/customers/{customer_id}", response_class=HTMLResponse)
 def web_customer_detail(customer_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     customer = db.query(Customer).filter(Customer.id == customer_id, Customer.organization_id == DEFAULT_ORG_ID).first()
@@ -1243,6 +1369,7 @@ def web_customer_detail(customer_id: int, request: Request, db: Session = Depend
     return templates.TemplateResponse("customer_detail.html", {
         "request": request, "customer": customer, "invoices": invoices, "total_billed": total_billed,
         "current_user": current_user,
+        "credits": _credit_rows(db, customer_id=customer_id), "is_owner": current_user.role == UserRole.owner,
     })
 
 
@@ -1281,19 +1408,28 @@ def web_view_source_pdf(invoice_id: int, db: Session = Depends(get_db), current_
     if invoice is None or not invoice.source_pdf_filename:
         raise HTTPException(status_code=404, detail="No original document is linked to this invoice.")
 
-    file_path = UPLOAD_DIR / invoice.source_pdf_filename
-    if not file_path.exists():
-        # Exactly the scenario this fix was built to make visible instead
-        # of silent: a cloud redeploy wipes the ephemeral disk, but the
-        # database record survives - so this is a clear message, not a
-        # crash or a broken link that looks like a bug.
-        raise HTTPException(
-            status_code=404,
-            detail="This invoice has a linked document, but the file is no longer on disk "
-                   "(a free-tier cloud redeploy wipes locally-saved files - the extracted invoice data is unaffected).",
+    name = invoice.source_pdf_filename
+    document = document_service.get_document(db, invoice.organization_id, name)
+    if document is not None:
+        ext = Path(name).suffix
+        return Response(
+            content=document.content, media_type=document.media_type,
+            headers={"Content-Disposition": f'attachment; filename="{invoice.invoice_number}{ext}"'.replace("\r", "").replace("\n", "")},
         )
-    media_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
-    return FileResponse(file_path, media_type=media_type, filename=f"{invoice.invoice_number}{file_path.suffix}")
+
+    # Uploaded before documents were kept in the database: still served from
+    # disk if the file survived (read_legacy_file refuses anything that is not
+    # a generated name inside the upload directory).
+    legacy = document_service.read_legacy_file(name)
+    if legacy is not None:
+        media_type = mimetypes.guess_type(legacy.name)[0] or "application/octet-stream"
+        return FileResponse(legacy, media_type=media_type, filename=f"{invoice.invoice_number}{legacy.suffix}")
+
+    raise HTTPException(
+        status_code=404,
+        detail="This invoice has a linked document, but the file is no longer stored. It was uploaded before documents "
+               "were kept in the database and was on a server disk that has since been wiped - the extracted invoice data is unaffected.",
+    )
 
 
 @router.get("/invoices/{invoice_id}/pdf")
@@ -1327,6 +1463,54 @@ def web_generate_pay_link(invoice_id: int, db: Session = Depends(get_db), curren
     if invoice is not None:
         invoice_service.get_or_create_public_token(db, invoice)
     return RedirectResponse(f"/web/invoices/{invoice_id}", status_code=303)
+
+
+_CREDIT_NOTICES = {
+    "applied": ("success", "Applied. The on-account credit was used to pay this invoice."),
+    "invalid": ("error", "Nothing was applied: that amount is not available (it may exceed the credit, or what the invoice still owes), or the invoice is held for review."),
+}
+
+
+@router.post("/invoices/{invoice_id}/apply-credit")
+async def web_apply_on_account_credit(invoice_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+    """Pays down an invoice from the same customer's/vendor's on-account credit.
+    Every rule (same party, same currency, never more than is available or owed,
+    not while held for review) lives in on_account_service.apply_credit()."""
+    form = await request.form()
+    invoice = invoice_service.get_invoice(db, invoice_id)
+    if invoice is None or invoice.organization_id != DEFAULT_ORG_ID:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+    outcome = "invalid"
+    try:
+        credit = db.get(OnAccountCredit, int(form.get("credit_id") or 0))
+        amount = Decimal(form.get("amount") or "0")
+        if credit is not None:
+            on_account_service.apply_credit(db, credit, invoice, amount, applied_by=current_user.email)
+            _audit(db, "invoice", invoice_id, "apply_credit", current_user.email, {"credit_id": credit.id, "amount": str(amount)})
+            outcome = "applied"
+    except (on_account_service.OnAccountError, InvalidOperation, ValueError) as e:
+        db.rollback()
+        logger.warning("On-account credit not applied to invoice %s: %s", invoice_id, e)
+    return RedirectResponse(f"/web/invoices/{invoice_id}?credit={outcome}", status_code=303)
+
+
+@router.post("/credits/{credit_id}/refund")
+async def web_record_credit_refund(credit_id: int, request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_owner)):
+    """Owner-only. RECORDS that some of a credit was sent back to the payer (the transfer itself
+    happens outside this app); it reduces what is available and never goes below zero."""
+    form = await request.form()
+    credit = db.get(OnAccountCredit, credit_id)
+    if credit is None or credit.organization_id != DEFAULT_ORG_ID:
+        raise HTTPException(status_code=404, detail="Credit not found.")
+    try:
+        amount = Decimal(form.get("amount") or "0")
+        on_account_service.record_refund(db, credit, amount)
+        _audit(db, "on_account_credit", credit_id, "refund", current_user.email, {"amount": str(amount), "note": (form.get("note") or "")[:200]})
+    except (on_account_service.OnAccountError, InvalidOperation) as e:
+        db.rollback()
+        logger.warning("Credit refund not recorded for credit %s: %s", credit_id, e)
+    back = f"/web/customers/{credit.customer_id}" if credit.customer_id is not None else f"/web/vendors/{credit.vendor_id}"
+    return RedirectResponse(back, status_code=303)
 
 
 @router.post("/invoices/{invoice_id}/credit-notes/new")

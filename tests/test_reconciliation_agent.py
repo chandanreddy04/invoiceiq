@@ -162,3 +162,111 @@ def test_explain_unmatched_falls_back_cleanly_when_llm_unavailable(db_session, o
     invoice = make_invoice(db_session, org, InvoiceDirection.incoming, Decimal("50.00"), date(2026, 3, 1), vendor=vendor)
     with_suggestion = explain_unmatched_with_llm(txn, invoice)
     assert invoice.invoice_number in with_suggestion
+
+
+# ----------------------------------------------------------------------
+# Remaining-balance matching and review-state guard (2026-09-06 QA audit)
+# ----------------------------------------------------------------------
+
+def add_payment(db_session, invoice, amount):
+    db_session.add(Payment(invoice_id=invoice.id, amount=Decimal(amount), paid_date=date(2026, 5, 20), status="completed"))
+    invoice.payment_status = PaymentStatus.partially_paid
+    db_session.commit()
+
+
+def test_final_instalment_matches_the_remaining_balance(db_session, org, vendor):
+    """The audit's reproduction: 80 already paid on a 100 invoice, then a
+    final 20 arrives. Matching on the original total meant it never matched."""
+    due = date(2026, 6, 1)
+    invoice = make_invoice(db_session, org, InvoiceDirection.incoming, Decimal("100.00"), due, vendor=vendor)
+    add_payment(db_session, invoice, "80.00")
+    txn = make_txn(db_session, org, Decimal("-20.00"), due + timedelta(days=3))
+
+    reconcile_transaction(db_session, org.id, txn)
+    db_session.commit()
+
+    assert txn.status == "matched"
+    assert txn.matched_invoice_id == invoice.id
+    db_session.refresh(invoice)
+    assert invoice.payment_status == PaymentStatus.paid
+    assert db_session.query(Payment).filter(Payment.invoice_id == invoice.id).count() == 2
+
+
+def test_original_total_no_longer_matches_a_part_paid_invoice(db_session, org, vendor):
+    due = date(2026, 6, 1)
+    invoice = make_invoice(db_session, org, InvoiceDirection.incoming, Decimal("100.00"), due, vendor=vendor)
+    add_payment(db_session, invoice, "80.00")
+    txn = make_txn(db_session, org, Decimal("-100.00"), due)  # would overpay by 80
+
+    reconcile_transaction(db_session, org.id, txn)
+
+    assert txn.status == "unmatched"
+    assert txn.suggested_invoice_id is None
+
+
+def test_record_payment_marks_partially_paid_when_less_than_owed(db_session, org, vendor):
+    from app.agents.reconciliation_agent import _record_payment
+
+    due = date(2026, 6, 1)
+    invoice = make_invoice(db_session, org, InvoiceDirection.incoming, Decimal("100.00"), due, vendor=vendor)
+    txn = make_txn(db_session, org, Decimal("-30.00"), due)
+
+    _record_payment(db_session, invoice, txn)
+    db_session.commit()
+
+    db_session.refresh(invoice)
+    assert invoice.payment_status == PaymentStatus.partially_paid
+
+
+@pytest.mark.parametrize("blocked", [InvoiceStatus.rejected, InvoiceStatus.pending_review])
+def test_blocked_invoice_is_never_auto_matched_only_suggested(db_session, org, vendor, blocked):
+    """A rejected or awaiting-review invoice must not be quietly marked
+    paid by an automatic match - it can only be suggested to a human."""
+    due = date(2026, 6, 1)
+    invoice = make_invoice(db_session, org, InvoiceDirection.incoming, Decimal("500.00"), due, vendor=vendor)
+    invoice.invoice_status = blocked
+    db_session.commit()
+    txn = make_txn(db_session, org, Decimal("-500.00"), due + timedelta(days=2))  # in the exact-match window
+
+    reconcile_transaction(db_session, org.id, txn)
+    db_session.commit()
+
+    assert txn.status == "unmatched"
+    assert txn.match_confidence == "likely"
+    assert txn.suggested_invoice_id == invoice.id
+    db_session.refresh(invoice)
+    assert invoice.payment_status == PaymentStatus.unpaid
+    assert db_session.query(Payment).filter(Payment.invoice_id == invoice.id).count() == 0
+
+
+def test_eligible_invoice_still_auto_matches_beside_a_blocked_one(db_session, org, vendor):
+    due = date(2026, 6, 1)
+    good = make_invoice(db_session, org, InvoiceDirection.incoming, Decimal("300.00"), due, vendor=vendor, number="INV-GOOD")
+    bad = make_invoice(db_session, org, InvoiceDirection.incoming, Decimal("300.00"), due, vendor=vendor, number="INV-BAD")
+    bad.invoice_status = InvoiceStatus.rejected
+    db_session.commit()
+    txn = make_txn(db_session, org, Decimal("-300.00"), due)
+
+    reconcile_transaction(db_session, org.id, txn)
+    db_session.commit()
+
+    assert txn.status == "matched"
+    assert txn.matched_invoice_id == good.id
+    db_session.refresh(bad)
+    assert bad.payment_status == PaymentStatus.unpaid
+
+
+def test_a_human_can_still_knowingly_confirm_a_blocked_invoice(db_session, org, vendor):
+    due = date(2026, 6, 1)
+    invoice = make_invoice(db_session, org, InvoiceDirection.incoming, Decimal("500.00"), due, vendor=vendor)
+    invoice.invoice_status = InvoiceStatus.pending_review
+    db_session.commit()
+    txn = make_txn(db_session, org, Decimal("-500.00"), due)
+    reconcile_transaction(db_session, org.id, txn)
+
+    confirm_match(db_session, invoice, txn)
+    db_session.commit()
+
+    assert txn.status == "matched"
+    db_session.refresh(invoice)
+    assert invoice.payment_status == PaymentStatus.paid

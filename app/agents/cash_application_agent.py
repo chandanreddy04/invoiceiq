@@ -64,12 +64,13 @@ import logging
 from decimal import Decimal
 from itertools import combinations
 
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.agents.reconciliation_agent import REVIEW_BLOCKED_STATUSES
 from app.models.models import (
     BankTransaction, Invoice, InvoiceDirection, PaymentStatus, Payment, SuggestedAllocation,
 )
+from app.services import balance_service
 from app.services.llm_client import LLMUnavailableError, chat
 
 logger = logging.getLogger(__name__)
@@ -85,8 +86,16 @@ MIN_PARTIAL_FRACTION = Decimal("0.10")
 MAX_SPLIT_INVOICES = 6
 
 
-def _open_customer_invoices(db: Session, org_id: int, customer_id: int, currency: str) -> list[Invoice]:
-    return (
+def _open_customer_invoices(
+    db: Session, org_id: int, customer_id: int, currency: str,
+) -> list[tuple[Invoice, Decimal]]:
+    """(invoice, REMAINING balance) pairs for one customer. Allocations are
+    built from what is still owed, never the original total - proposing
+    against the total could over-allocate an invoice that was already
+    partly paid (the 2026-09-06 QA audit proposed 50 against an invoice
+    with only 20 left). Invoices a human rejected or that await owner
+    review are left out entirely, same rule as Reconciliation."""
+    invoices = (
         db.query(Invoice)
         .filter(
             Invoice.organization_id == org_id,
@@ -97,6 +106,11 @@ def _open_customer_invoices(db: Session, org_id: int, customer_id: int, currency
         )
         .all()
     )
+    remaining = balance_service.remaining_balances(db, invoices)
+    return [
+        (inv, remaining[inv.id]) for inv in invoices
+        if remaining[inv.id] > 0 and inv.invoice_status not in REVIEW_BLOCKED_STATUSES
+    ]
 
 
 def find_split_candidates(db: Session, org_id: int, txn: BankTransaction) -> list[Invoice] | None:
@@ -114,13 +128,13 @@ def find_split_candidates(db: Session, org_id: int, txn: BankTransaction) -> lis
         ).distinct().all()
     ]
     for customer_id in customer_ids:
-        invoices = _open_customer_invoices(db, org_id, customer_id, txn.currency)
-        if len(invoices) < 2:
+        open_invoices = _open_customer_invoices(db, org_id, customer_id, txn.currency)
+        if len(open_invoices) < 2:
             continue
-        for size in range(2, min(len(invoices), MAX_SPLIT_INVOICES) + 1):
-            for combo in combinations(invoices, size):
-                if sum((inv.total for inv in combo), Decimal("0")) == txn.amount:
-                    return list(combo)
+        for size in range(2, min(len(open_invoices), MAX_SPLIT_INVOICES) + 1):
+            for combo in combinations(open_invoices, size):
+                if sum((remaining for _, remaining in combo), Decimal("0")) == txn.amount:
+                    return [inv for inv, _ in combo]
     return None
 
 
@@ -131,13 +145,19 @@ def find_partial_candidate(db: Session, org_id: int, txn: BankTransaction) -> In
     if txn.amount <= 0:
         return None
 
+    # total > amount only prunes (remaining can never exceed total); the
+    # real test below is against what is still owed.
+    open_invoices = db.query(Invoice).filter(
+        Invoice.organization_id == org_id, Invoice.direction == InvoiceDirection.outgoing,
+        Invoice.payment_status != PaymentStatus.paid, Invoice.currency == txn.currency,
+        Invoice.total > txn.amount,
+    ).all()
+    remaining = balance_service.remaining_balances(db, open_invoices)
     candidates = [
-        inv for inv in db.query(Invoice).filter(
-            Invoice.organization_id == org_id, Invoice.direction == InvoiceDirection.outgoing,
-            Invoice.payment_status != PaymentStatus.paid, Invoice.currency == txn.currency,
-            Invoice.total > txn.amount,
-        ).all()
-        if txn.amount >= inv.total * MIN_PARTIAL_FRACTION
+        inv for inv in open_invoices
+        if inv.invoice_status not in REVIEW_BLOCKED_STATUSES
+        and remaining[inv.id] > txn.amount
+        and txn.amount >= remaining[inv.id] * MIN_PARTIAL_FRACTION
     ]
     if len(candidates) == 1:
         return candidates[0]
@@ -153,8 +173,9 @@ def propose_allocation(db: Session, org_id: int, txn: BankTransaction) -> None:
 
     split = find_split_candidates(db, org_id, txn)
     if split:
+        remaining = balance_service.remaining_balances(db, split)
         for inv in split:
-            db.add(SuggestedAllocation(bank_transaction_id=txn.id, invoice_id=inv.id, amount=inv.total, kind="split_share"))
+            db.add(SuggestedAllocation(bank_transaction_id=txn.id, invoice_id=inv.id, amount=remaining[inv.id], kind="split_share"))
         return
 
     partial = find_partial_candidate(db, org_id, txn)
@@ -187,29 +208,48 @@ def run_cash_application(db: Session, org_id: int) -> dict:
     return {"scanned": len(candidates), "proposed": proposed}
 
 
-def apply_allocation(db: Session, txn: BankTransaction) -> None:
+def apply_allocation(db: Session, txn: BankTransaction) -> bool:
     """The one place this agent moves money - only ever called from a
     human's explicit "Apply" click. Turns every SuggestedAllocation row
     for this transaction into a real Payment row (see reconciliation_
     agent._record_payment - this is that same pattern, just possibly
     writing several rows instead of one), and sets each invoice to
     "paid" once the allocation covers its full remaining balance, or
-    "partially_paid" otherwise."""
+    "partially_paid" otherwise.
+
+    A proposal can go stale between being shown and being clicked: an
+    invoice may have been paid, credited or rejected in the meantime. So
+    every allocation is re-checked against the CURRENT remaining balance
+    first, all-or-nothing - if any one no longer fits, no Payment is
+    written at all, the stale proposal is cleared (the next page load
+    re-derives a fresh one) and this returns False. Returns True when
+    money was actually applied."""
     allocations = db.query(SuggestedAllocation).filter(SuggestedAllocation.bank_transaction_id == txn.id).all()
+    if not allocations:
+        return False
+
+    remaining = balance_service.remaining_balances(db, [a.invoice for a in allocations])
+    if any(
+        a.amount > remaining[a.invoice_id] or a.invoice.invoice_status in REVIEW_BLOCKED_STATUSES
+        for a in allocations
+    ):
+        db.query(SuggestedAllocation).filter(SuggestedAllocation.bank_transaction_id == txn.id).delete()
+        return False
+
     for alloc in allocations:
-        invoice = alloc.invoice
-        already_paid = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter(Payment.invoice_id == invoice.id).scalar()
         db.add(Payment(
-            invoice_id=invoice.id, amount=alloc.amount, paid_date=txn.transaction_date,
+            invoice_id=alloc.invoice_id, amount=alloc.amount, paid_date=txn.transaction_date,
             method="bank_transfer", status="completed", bank_transaction_id=txn.id,
         ))
-        total_paid = Decimal(already_paid) + alloc.amount
-        invoice.payment_status = PaymentStatus.paid if total_paid >= invoice.total else PaymentStatus.partially_paid
+        alloc.invoice.payment_status = (
+            PaymentStatus.paid if alloc.amount >= remaining[alloc.invoice_id] else PaymentStatus.partially_paid
+        )
 
     if len(allocations) == 1:
         txn.matched_invoice_id = allocations[0].invoice_id
     txn.status = "matched"
     db.query(SuggestedAllocation).filter(SuggestedAllocation.bank_transaction_id == txn.id).delete()
+    return True
 
 
 def _allocation_prompt(txn: BankTransaction, allocations: list[SuggestedAllocation]) -> str:

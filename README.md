@@ -97,7 +97,7 @@ app/
 ├── models/                     SQLAlchemy ORM models
 ├── schemas/                     Pydantic request/response + LLM structured-output schemas
 ├── database/                     engine/session setup
-├── api/                            JSON API routers (no auth - see Security)
+├── api/                            JSON API routers (login required - see Security)
 ├── web/                             server-rendered HTML routes (auth-gated)
 ├── templates/                        Jinja2 templates
 ├── security/                          auth (password hashing + signed sessions), RBAC deps
@@ -163,7 +163,7 @@ cp .env.example .env          # macOS/Linux
 copy .env.example .env        # Windows
 ```
 
-Every variable the application actually reads is declared in `.env.example` with a safe local-dev default — see the file for the full, accurate list (`DATABASE_URL`, `OLLAMA_HOST`, `OLLAMA_MODEL`, `OLLAMA_VISION_MODEL`, `GROQ_VISION_MODEL`, `SECRET_KEY`, `UPLOAD_DIR`, `MAX_UPLOAD_SIZE_MB`, `LOG_LEVEL`, `APP_NAME`, `APP_ENV`, `DATA_DIR`, `LOG_DIR`). Set a real `SECRET_KEY` before deploying anywhere beyond your own machine:
+Every variable the application actually reads is declared in `.env.example` with a safe local-dev default — see the file for the full, accurate list (`DATABASE_URL`, `OLLAMA_HOST`, `OLLAMA_MODEL`, `OLLAMA_VISION_MODEL`, `GROQ_VISION_MODEL`, `SECRET_KEY`, `UPLOAD_DIR` (legacy: old uploads are copied into the database on startup), `MAX_UPLOAD_SIZE_MB`, `DOCUMENT_ORPHAN_DAYS`, `LOG_LEVEL`, `APP_NAME`, `APP_ENV`, `DATA_DIR`, `LOG_DIR`). Set a real `SECRET_KEY` before deploying anywhere beyond your own machine:
 ```bash
 python -c "import secrets; print(secrets.token_hex(32))"
 ```
@@ -304,8 +304,14 @@ Real numbers from `python scripts/evaluate_agents.py`, run against the actual lo
 - Tool misuse: agents can only call a fixed, named set of functions (`app/tools/`) — never raw SQL, never arbitrary code
 - Upload validation: file type (PDF-only) and size (`MAX_UPLOAD_SIZE_MB`, default 10MB) enforced before any processing; uploaded files are saved under a generated filename (never the client-supplied name), which closes off path traversal entirely rather than trying to sanitize it
 - Audit trail: every human-initiated create/update/delete/approve/reject action is recorded in `AuditLog`
+- Card payments are not final when recorded: a Stripe refund (`charge.refunded`) or a lost dispute (`charge.dispute.closed`) is recorded as a negative payment, so the invoice owes again and every balance corrects itself; an open dispute (`charge.dispute.created`) is shown to the owner on the Dashboard with its response deadline, and the ledger moves only when it is lost. Events are signature-verified and idempotent (a re-delivered event records nothing more). Enable `charge.refunded`, `charge.dispute.created` and `charge.dispute.closed` on the Stripe webhook endpoint alongside `checkout.session.completed`. **Unverified against real Stripe:** all Stripe handling (checkout, paid sessions, refunds, disputes) has only been tested with synthetic events built from Stripe's documented format, never against Stripe itself - run the test-mode checklist in `docs/STRIPE_TEST_MODE.md` before relying on it. With `STRIPE_SECRET_KEY` unset (the default) none of it is active and the pay page says online payment isn't set up
+- Backups: the owner can download the whole database plus every original document as one ZIP from the Dashboard (a POST, owner-only, audit-logged), and the Dashboard nags if none was taken in the last 7 days. `python scripts/restore_backup.py <file>` loads one into an EMPTY database after checking it against its own SHA-256 manifest, all in one transaction (tested by restoring into a fresh database and comparing every table and document). The file contains all financial records and login password hashes - store it securely. Restoring on PostgreSQL also resets the id counters. The restore is tested on both SQLite and a real PostgreSQL 16 (a service container in CI, `tests/test_backup_postgres.py`): Postgres-to-Postgres, SQLite-to-Postgres and Postgres-to-SQLite round trips, new rows getting ids after restored ones, and a failed restore leaving the database untouched. To run those tests yourself, point `POSTGRES_TEST_URL` at a scratch database (they drop and recreate its tables)
+- A payment slightly short of an invoice (a bank fee or small discount) can be applied and the gap written off with a numbered credit note, in one all-or-nothing step, by the account owner only, from a fresh re-check of the ledger; every write-off and refusal is audit-logged. An overpayment's excess, or money from a known payer with no open invoice, can be kept on account as a credit (shown on the customer/vendor page, applied to a later invoice of the same party and currency, refunds recorded by the owner); duplicates and refunds still go to a person
+- Original uploaded documents (PDF/scan/photo) are stored in the database, not on the server's disk, so they survive a redeploy; they are exactly as durable as the database (a free Postgres that expires takes them with it, so back up or upgrade it), and an upload never attached to an invoice is deleted after `DOCUMENT_ORPHAN_DAYS` (default 7). Document filenames are generated and strictly validated: a client-supplied `source_pdf_filename` used to be joined onto the upload directory, so an authenticated user could download any readable server file (e.g. `../../.env`) - that is closed
+- The AI Assistant says when it did not answer the question: if the model is unreachable or unusable the page says the summary shown is NOT an answer; words with a closed meaning (paid/unpaid/overdue, incoming/outgoing, "over 500", a vendor's own name) the model missed are applied and listed; and a question with nothing to filter by lists nothing instead of dumping every invoice
+- Edits are re-assessed: changing an invoice's amount, party, number, dates, currency or line items re-runs the fraud/risk check and classifies any new line items. An edit can escalate an invoice to review but never quietly clears one awaiting review, an earlier approval does not survive a still-risky edit, and an edit that would duplicate another invoice, put the due date before the invoice date, change the currency or cut the total below what is already paid/credited is refused with nothing changed
 
-**Documented limitation:** the JSON API (`app/api/*`) has no authentication of its own — only the web UI is gated. Tested explicitly (`test_json_api_is_not_gated_by_login`) so this stays visible rather than silently drifting. A real deployment would need API-key or OAuth2 authentication added to those routes.
+**JSON API access:** every route in `app/api/*` requires a login - the same session cookie as the web UI (sign in at `/web/login`). An unauthenticated call gets a JSON `401`. Changing an invoice's *review* status through the API is owner-only (as the web UI's status override already was), records are scoped to the signed-in user's organization (another organization's id returns `404`), and every API create/update/delete is written to the audit log with who did it. Public by design: `/health`, the customer pay page `/pay/<token>`, and Stripe's signature-verified webhook. Not yet provided: API keys or OAuth2 for non-browser clients - an API client today must log in and keep the session cookie. Before this was fixed (2026-09-06 QA audit), anonymous requests could list every invoice, including the public pay tokens, and change payment status.
 
 ## Troubleshooting
 
@@ -325,7 +331,7 @@ Real numbers from `python scripts/evaluate_agents.py`, run against the actual lo
 - No OCR (no Tesseract/EasyOCR dependency, still a deliberate simplification) — but scanned PDFs and photographed/screenshotted invoices (JPG/PNG) are supported via a vision-capable LLM fallback when PyMuPDF finds no text layer (`OLLAMA_VISION_MODEL` / `GROQ_VISION_MODEL`). Less reliable than text extraction; the UI flags it as such and there's no further fallback if the vision model itself is unavailable.
 - Docker path is written but not build-verified locally (no Docker on the development machine) — flagged explicitly above, not silently assumed to work.
 - Single-organization only; multi-tenant support would need `organization_id` scoping added to a few tables (e.g. `ApprovalRequest`) that currently assume one org.
-- JSON API has no authentication (web UI does) — see Security.
+- The JSON API requires a login (session cookie) but has no API-key or OAuth2 option for non-browser clients — see Security.
 - `datetime.utcnow()` deprecation was fixed project-wide (`app/utils/time.py`); two cosmetic library-level warnings remain (FastAPI's `on_event`, Starlette's `TemplateResponse` argument order) — functional on current versions, left as-is to avoid unnecessary framework-API churn.
 
 ## Future Work
@@ -336,7 +342,7 @@ Real numbers from `python scripts/evaluate_agents.py`, run against the actual lo
 - ~~Larger local model (7B+) to reduce the compound-query intent-parsing gap~~ — tried (llama3.1:8b), did not help.
 - ~~Reasoning model for the compound-query gap~~ — tried (`deepseek-r1:8b`), made it worse (measured live: 78.7s/wrong, 303.5s/no answer).
 - ~~Decomposed multi-turn extraction for the compound-query gap~~ — done: `parse_intent_decomposed()`, 100% exact-match across three runs; see the Resolved finding above.
-- ~~Real payment-gateway integration~~ — done: Stripe Checkout (`app/services/payment_service.py`), config-gated by `STRIPE_SECRET_KEY`/`STRIPE_WEBHOOK_SECRET`, same opt-in pattern as SMTP/Groq.
+- ~~Real payment-gateway integration~~ — built, **not yet verified against real Stripe** (see `docs/STRIPE_TEST_MODE.md`): Stripe Checkout (`app/services/payment_service.py`), config-gated by `STRIPE_SECRET_KEY`/`STRIPE_WEBHOOK_SECRET`, same opt-in pattern as SMTP/Groq.
 - Docker path build-verification on a machine with Docker installed
 
 ## License

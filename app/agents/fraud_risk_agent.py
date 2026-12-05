@@ -288,3 +288,67 @@ def run_fraud_check(db: Session, invoice: Invoice) -> FraudFlag | None:
     db.commit()
     db.refresh(flag)
     return flag
+
+
+def run_fraud_recheck(db: Session, invoice: Invoice, previous_status: InvoiceStatus) -> FraudFlag | None:
+    """Re-assess an invoice AFTER a material edit (amount, party, number,
+    dates, currency, line items). Without this an invoice could be created
+    for 100, pass as zero-risk and "validated", then be edited to 100,000
+    and keep that clean state forever (2026-09-06 QA audit).
+
+    The rule for what an edit may do to the review status: it can ESCALATE
+    an invoice, never quietly de-escalate one a person is looking at.
+      - high risk now, and not already awaiting a decision -> pending_review
+        with a fresh approval request (an earlier approval was for the
+        content as it was, so it no longer counts)
+      - rejected stays rejected (an owner's decision; only an owner changes it)
+      - pending_review stays pending_review even if the new score is low:
+        an open request exists, and letting an edit clear it would make
+        "edit the number down" a way around the owner's review
+      - an approval whose edited invoice is no longer high risk returns to
+        validated (nothing left to approve)
+    Always records a fresh FraudFlag and updates risk_score, so the detail
+    page shows the assessment of the invoice as it now is."""
+    party = get_party(invoice)
+    if party is None:
+        return None
+
+    signals = compute_risk_signals(db, invoice, party)
+    risk_score, reasons = score_risk(signals)
+    try:
+        explanation = explain_risk_with_llm(invoice, risk_score, reasons)
+    except LLMUnavailableError:
+        explanation = " ".join(reasons)
+
+    flag = FraudFlag(
+        invoice_id=invoice.id,
+        risk_score=Decimal(str(round(risk_score, 3))),
+        reasons_json=json.dumps(reasons),
+        explanation=explanation,
+    )
+    db.add(flag)
+    invoice.risk_score = Decimal(str(round(risk_score, 3)))
+
+    if risk_score >= HIGH_RISK_THRESHOLD:
+        if previous_status != InvoiceStatus.rejected:
+            invoice.invoice_status = InvoiceStatus.pending_review
+            already_waiting = (
+                db.query(ApprovalRequest)
+                .filter(
+                    ApprovalRequest.type == "high_risk_invoice",
+                    ApprovalRequest.related_id == invoice.id,
+                    ApprovalRequest.status == "pending",
+                )
+                .first()
+            )
+            if already_waiting is None:
+                db.add(ApprovalRequest(
+                    type="high_risk_invoice", related_id=invoice.id, requested_by_agent="fraud_risk_agent",
+                    reason=f"Re-assessed after an edit (was {previous_status.value}). {explanation}",
+                ))
+    elif previous_status == InvoiceStatus.approved:
+        invoice.invoice_status = InvoiceStatus.validated
+
+    db.commit()
+    db.refresh(flag)
+    return flag
