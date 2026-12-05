@@ -36,7 +36,7 @@ from app.models.models import (
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
-from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service
+from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service, payment_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services.validation_service import InvoiceValidationError
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
@@ -192,8 +192,12 @@ def web_logout():
 @router.get("/dashboard", response_class=HTMLResponse)
 def web_dashboard(request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     stats = invoice_tools.get_dashboard_stats(db, DEFAULT_ORG_ID)
-    backup = backup_service.backup_status(db) if current_user.role == UserRole.owner else None
-    return templates.TemplateResponse("dashboard.html", {"request": request, "stats": stats, "backup": backup, "current_user": current_user})
+    is_owner = current_user.role == UserRole.owner
+    backup = backup_service.backup_status(db) if is_owner else None
+    disputes = payment_service.open_disputes(db) if is_owner else []
+    return templates.TemplateResponse("dashboard.html", {
+        "request": request, "stats": stats, "backup": backup, "disputes": disputes, "current_user": current_user,
+    })
 
 
 @router.post("/backup/download")

@@ -13,16 +13,18 @@ avoid ever needing to.
 
 import json
 import logging
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import stripe
+from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET
-from app.models.models import AuditLog, Invoice, InvoiceDirection, Payment, PaymentStatus, StripePayment
+from app.models.models import AuditLog, Invoice, InvoiceDirection, Payment, PaymentStatus, StripeDispute, StripePayment
 from app.services import balance_service
+from app.utils.time import utcnow_naive
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +181,11 @@ def record_checkout_payment(db: Session, session) -> str:
     )
     db.add(payment)
     db.flush()
-    db.add(StripePayment(session_id=session_id, invoice_id=invoice.id, payment_id=payment.id, amount=amount))
+    intent = _field(session, "payment_intent")
+    db.add(StripePayment(
+        session_id=session_id, invoice_id=invoice.id, payment_id=payment.id, amount=amount,
+        payment_intent_id=intent if isinstance(intent, str) else None, reversed_amount=Decimal("0"),
+    ))
     invoice.payment_status = PaymentStatus.paid if amount >= owed else PaymentStatus.partially_paid
 
     details = {"session_id": session_id, "amount": str(amount), "owed_before": str(owed)}
@@ -198,3 +204,153 @@ def record_checkout_payment(db: Session, session) -> str:
         return "duplicate"
     logger.info("Invoice %s: recorded Stripe payment of %s (session %s)", invoice.id, amount, session_id)
     return "recorded"
+
+
+
+# ------------------------------------------------- money taken back afterwards
+# A card payment is not final the moment it is recorded: the customer may be
+# refunded, or dispute the charge with their bank. The ledger must follow, or
+# an invoice stays "paid" for money we no longer have. Reversals are recorded
+# as NEGATIVE payments (method stripe_refund / stripe_dispute_lost), so every
+# balance in the app - which sums payments - corrects itself with no special case.
+
+def _stripe_payment_for(db: Session, payment_intent) -> StripePayment | None:
+    if not isinstance(payment_intent, str) or not payment_intent:
+        return None
+    return db.query(StripePayment).filter(StripePayment.payment_intent_id == payment_intent).first()
+
+
+def _resettle(db: Session, invoice: Invoice) -> None:
+    """Set the payment status from the money that is actually there now."""
+    owed = balance_service.remaining_balance(db, invoice)
+    if owed <= 0:
+        invoice.payment_status = PaymentStatus.paid
+    elif balance_service.amount_paid(db, invoice.id) + balance_service.amount_credited(db, invoice.id) <= 0:
+        invoice.payment_status = PaymentStatus.unpaid
+    else:
+        invoice.payment_status = PaymentStatus.partially_paid
+
+
+def _reverse(db: Session, sp: StripePayment, amount: Decimal, method: str, audit_action: str, details: dict) -> bool:
+    """Record `amount` taken back against a Stripe payment. Returns False (and
+    records nothing) if another delivery of the same event got there first.
+    The guard is a compare-and-set on the running total, so two simultaneous
+    deliveries cannot both write a reversal."""
+    previous = Decimal(sp.reversed_amount or 0)
+    claimed = db.execute(
+        update(StripePayment)
+        .where(StripePayment.id == sp.id, func.coalesce(StripePayment.reversed_amount, 0) == previous)
+        .values(reversed_amount=previous + amount)
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        return False
+    invoice = db.get(Invoice, sp.invoice_id)
+    db.add(Payment(invoice_id=invoice.id, amount=-amount, paid_date=date.today(), method=method, status="completed"))
+    db.flush()
+    _resettle(db, invoice)
+    _audit(db, invoice.id, audit_action, {**details, "amount": str(amount), "invoice_now_owes": str(balance_service.remaining_balance(db, invoice))})
+    return True
+
+
+def record_refund(db: Session, charge) -> str:
+    """A signature-verified `charge.refunded`. The charge carries the CUMULATIVE
+    amount refunded, so only the part not yet recorded is written - which also
+    makes a re-delivered event harmless. Codes:
+      recorded          a negative payment was written; the invoice owes again
+      duplicate         nothing new to record
+      unknown_payment   not a payment this app recorded (e.g. made outside it)"""
+    sp = _stripe_payment_for(db, _field(charge, "payment_intent"))
+    if sp is None:
+        return "unknown_payment"
+    currency = (_field(charge, "currency") or "").lower()
+    refunded_total = _amount_from_smallest_unit(int(_field(charge, "amount_refunded") or 0), currency or "usd")
+    already = Decimal(sp.reversed_amount or 0)
+    delta = min(refunded_total - already, Decimal(sp.amount) - already)       # never more than was received
+    if delta <= 0:
+        return "duplicate"
+    if not _reverse(db, sp, delta, "stripe_refund", "stripe_refund", {"charge_id": _field(charge, "id"), "refunded_total": str(refunded_total)}):
+        return "duplicate"
+    db.commit()
+    return "recorded"
+
+
+def _due_by(dispute) -> datetime | None:
+    details = _field(dispute, "evidence_details") or {}
+    due = _field(details, "due_by")
+    return datetime.fromtimestamp(int(due), tz=timezone.utc).replace(tzinfo=None) if due else None
+
+
+def record_dispute_opened(db: Session, dispute) -> str:
+    """`charge.dispute.created`: remember it so the owner is told to respond
+    before the deadline. The ledger does not change yet - the money is only
+    gone if the dispute is lost. Codes: recorded | duplicate | unknown_payment"""
+    sp = _stripe_payment_for(db, _field(dispute, "payment_intent"))
+    if sp is None:
+        return "unknown_payment"
+    dispute_id = _field(dispute, "id")
+    if not dispute_id or db.query(StripeDispute).filter(StripeDispute.dispute_id == dispute_id).first() is not None:
+        return "duplicate"
+    currency = (_field(dispute, "currency") or "").lower()
+    amount = _amount_from_smallest_unit(int(_field(dispute, "amount") or 0), currency or "usd")
+    db.add(StripeDispute(
+        dispute_id=dispute_id, invoice_id=sp.invoice_id, amount=amount, currency=currency.upper() or "USD",
+        reason=_field(dispute, "reason"), status=_field(dispute, "status") or "needs_response", evidence_due_by=_due_by(dispute),
+    ))
+    _audit(db, sp.invoice_id, "stripe_dispute_opened", {"dispute_id": dispute_id, "amount": str(amount), "reason": _field(dispute, "reason")})
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return "duplicate"
+    return "recorded"
+
+
+_FINAL_DISPUTE = {"won", "lost", "warning_closed"}
+
+
+def record_dispute_closed(db: Session, dispute) -> str:
+    """`charge.dispute.closed`. Lost: the money is gone, so the payment is
+    reversed (a negative payment, the invoice owes again). Won, or an early
+    inquiry closed: nothing changes in the ledger. Codes:
+      lost_recorded | won | duplicate | unknown_payment | still_open"""
+    status = _field(dispute, "status")
+    if status not in _FINAL_DISPUTE:
+        return "still_open"
+    sp = _stripe_payment_for(db, _field(dispute, "payment_intent"))
+    if sp is None:
+        return "unknown_payment"
+    record = db.query(StripeDispute).filter(StripeDispute.dispute_id == _field(dispute, "id")).first()
+    if record is None:                      # we missed the "created" event: record it now so the history is complete
+        if record_dispute_opened(db, dispute) == "unknown_payment":
+            return "unknown_payment"
+        record = db.query(StripeDispute).filter(StripeDispute.dispute_id == _field(dispute, "id")).first()
+    if record.status in _FINAL_DISPUTE and (record.status != "lost" or record.reversal_recorded):
+        return "duplicate"
+
+    record.status = status
+    record.closed_at = utcnow_naive()
+    if status != "lost":
+        _audit(db, record.invoice_id, "stripe_dispute_closed", {"dispute_id": record.dispute_id, "outcome": status})
+        db.commit()
+        return "won"
+    already = Decimal(sp.reversed_amount or 0)
+    amount = min(Decimal(record.amount), Decimal(sp.amount) - already)
+    if amount > 0 and not _reverse(db, sp, amount, "stripe_dispute_lost", "stripe_dispute_lost", {"dispute_id": record.dispute_id}):
+        return "duplicate"
+    record.reversal_recorded = True
+    db.commit()
+    return "lost_recorded"
+
+
+def open_disputes(db: Session) -> list[dict]:
+    """Disputes still awaiting an answer, soonest deadline first - what the
+    owner's Dashboard warns about. Missing the evidence deadline loses the dispute by default."""
+    rows = (
+        db.query(StripeDispute, Invoice)
+        .join(Invoice, Invoice.id == StripeDispute.invoice_id)
+        .filter(StripeDispute.status.notin_(_FINAL_DISPUTE))
+        .order_by(StripeDispute.evidence_due_by.is_(None), StripeDispute.evidence_due_by.asc())
+        .all()
+    )
+    return [{"dispute": d, "invoice": inv} for d, inv in rows]

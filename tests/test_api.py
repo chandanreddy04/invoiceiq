@@ -2297,3 +2297,78 @@ def test_only_the_owner_can_record_a_refund_of_credit(client):
     db = client.session_factory()
     assert db.query(OnAccountCredit).one().refunded_amount == 20
     db.close()
+
+
+# --- Stripe refunds and disputes arriving by webhook ------------------------------------
+
+def _paid_through_stripe(client, monkeypatch, invoice_number="REFUND-1"):
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client, invoice_number=invoice_number)
+    event = _session_event(invoice_id, session_id="cs_refund")
+    event["data"]["object"]["payment_intent"] = "pi_web"
+    payload, headers = _signed(event)
+    assert client.post("/stripe/webhook", content=payload, headers=headers).status_code == 200
+    return invoice_id
+
+
+def _post_event(client, event_type, obj):
+    payload, headers = _signed({"id": "evt_" + event_type, "type": event_type, "data": {"object": obj}})
+    return client.post("/stripe/webhook", content=payload, headers=headers)
+
+
+def test_a_refund_webhook_makes_the_invoice_owe_again_and_shows_on_its_page(client, monkeypatch):
+    from app.models.models import Invoice
+    invoice_id = _paid_through_stripe(client, monkeypatch)
+
+    assert _post_event(client, "charge.refunded", {"id": "ch_1", "payment_intent": "pi_web", "amount_refunded": 50000, "currency": "usd"}).status_code == 200
+
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "unpaid"
+    db.close()
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    page = client.get(f"/web/invoices/{invoice_id}").text
+    assert "-500.00 USD via stripe_refund" in page
+
+
+def test_the_same_refund_delivered_twice_is_recorded_once(client, monkeypatch):
+    from app.models.models import Payment
+    invoice_id = _paid_through_stripe(client, monkeypatch)
+    for _ in range(3):
+        _post_event(client, "charge.refunded", {"id": "ch_1", "payment_intent": "pi_web", "amount_refunded": 20000, "currency": "usd"})
+    db = client.session_factory()
+    assert [p.amount for p in db.query(Payment).filter(Payment.method == "stripe_refund")] == [-200]
+    db.close()
+
+
+def test_an_unsigned_refund_event_changes_nothing(client, monkeypatch):
+    import json
+    from app.models.models import Invoice
+    invoice_id = _paid_through_stripe(client, monkeypatch)
+    forged = json.dumps({"id": "evt_x", "type": "charge.refunded", "data": {"object": {"payment_intent": "pi_web", "amount_refunded": 50000, "currency": "usd"}}})
+    assert client.post("/stripe/webhook", content=forged, headers={"stripe-signature": "forged"}).status_code == 400
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "paid"
+    db.close()
+
+
+def test_an_open_dispute_is_flagged_to_the_owner_on_the_dashboard_until_it_closes(client, monkeypatch):
+    invoice_id = _paid_through_stripe(client, monkeypatch, invoice_number="DISPUTE-1")
+    dispute = {"id": "dp_web", "payment_intent": "pi_web", "amount": 50000, "currency": "usd", "status": "needs_response",
+               "reason": "product_not_received", "evidence_details": {"due_by": 1_900_000_000}}
+    _post_event(client, "charge.dispute.created", dispute)
+
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    page = client.get("/web/dashboard").text
+    assert "1 open card dispute" in page and "DISPUTE-1" in page and "product not received" in page and "respond by" in page
+
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert "open card dispute" not in client.get("/web/dashboard").text         # owner-only
+
+    _post_event(client, "charge.dispute.closed", {**dispute, "status": "lost"})
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    assert "open card dispute" not in client.get("/web/dashboard").text
+    from app.models.models import Invoice
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "unpaid"          # the lost dispute reversed the payment
+    db.close()

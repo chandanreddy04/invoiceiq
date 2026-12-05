@@ -109,5 +109,11 @@ async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
     if event["type"] in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
         outcome = payment_service.record_checkout_payment(db, event["data"]["object"])
         logger.info("Stripe %s handled: %s", event["type"], outcome)
+    elif event["type"] == "charge.refunded":
+        logger.info("Stripe charge.refunded handled: %s", payment_service.record_refund(db, event["data"]["object"]))
+    elif event["type"] == "charge.dispute.created":
+        logger.info("Stripe charge.dispute.created handled: %s", payment_service.record_dispute_opened(db, event["data"]["object"]))
+    elif event["type"] == "charge.dispute.closed":
+        logger.info("Stripe charge.dispute.closed handled: %s", payment_service.record_dispute_closed(db, event["data"]["object"]))
 
     return {"received": True}

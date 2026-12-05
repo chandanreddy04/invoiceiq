@@ -541,7 +541,33 @@ class StripePayment(Base):
     invoice_id = Column(Integer, ForeignKey("invoices.id"), nullable=False)
     payment_id = Column(Integer, ForeignKey("payments.id"), nullable=False)
     amount = Column(Numeric(12, 2), nullable=False)
+    # Stripe's id for the charge's payment: how a LATER refund or dispute event finds this payment.
+    payment_intent_id = Column(String(255), nullable=True, index=True)
+    # Money taken back since: refunds plus lost disputes (cumulative). Makes a re-delivered event a no-op.
+    reversed_amount = Column(Numeric(12, 2), nullable=True, default=0)
     created_at = Column(DateTime, default=utcnow_naive)
+
+
+class StripeDispute(Base):
+    """
+    A card dispute (chargeback) on a payment we recorded. While it is open the
+    money is at risk and someone has to answer it in Stripe before a deadline,
+    so it is shown on the owner's Dashboard. The ledger changes only when it is
+    FINAL: a lost dispute reverses the payment; a won one changes nothing.
+    """
+    __tablename__ = "stripe_disputes"
+
+    id = Column(Integer, primary_key=True)
+    dispute_id = Column(String(255), nullable=False, unique=True)
+    invoice_id = Column(Integer, ForeignKey("invoices.id"), nullable=False)
+    amount = Column(Numeric(12, 2), nullable=False)
+    currency = Column(String(3), nullable=False)
+    reason = Column(String(100), nullable=True)
+    status = Column(String(40), nullable=False)          # Stripe's: needs_response, under_review, won, lost, ...
+    evidence_due_by = Column(DateTime, nullable=True)
+    reversal_recorded = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, default=utcnow_naive)
+    closed_at = Column(DateTime, nullable=True)
 
 
 class ResolverCase(Base):

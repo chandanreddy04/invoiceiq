@@ -4,6 +4,22 @@
 <h1>📊 Dashboard</h1>
 <p>Maple Street Bakery Supply Co.</p>
 
+{% if disputes %}
+<div class="flash error" role="alert" style="background:#f8d7da;color:#721c24;">
+    <strong>⚠️ {{ disputes|length }} open card dispute{{ '' if disputes|length == 1 else 's' }}.</strong>
+    A customer's bank is contesting a payment. Answer it in the Stripe dashboard before the deadline - an unanswered dispute is lost.
+    <ul style="margin:0.25rem 0 0 1.1rem;">
+        {% for row in disputes %}
+        <li>
+            <a href="/web/invoices/{{ row.invoice.id }}">{{ row.invoice.invoice_number }}</a>:
+            {{ row.dispute.amount }} {{ row.dispute.currency }}{% if row.dispute.reason %} ({{ row.dispute.reason.replace('_', ' ') }}){% endif %}
+            {% if row.dispute.evidence_due_by %} - respond by <strong>{{ row.dispute.evidence_due_by.strftime('%Y-%m-%d') }}</strong>{% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}
+
 {% if backup %}
 <div class="flash {{ '' if backup.stale else 'success' }}" style="{% if backup.stale %}background:#fff3cd;color:#856404;{% endif %} display:flex; align-items:center; gap:1rem; flex-wrap:wrap;">
     <span>

@@ -160,9 +160,11 @@ beats the plain-code arm with zero wrong-confident proposals.
   the Stripe webhook, invoice PDFs and payment reminders all read the remaining
   balance through `balance_service` (step 6). Spend analytics (`aggregate` by
   vendor/customer/category) and invoice list/CSV deliberately still show amounts
-  *billed*. Stripe refunds and disputes are not handled (no event is consumed for
-  them), and a payment in a different currency than the invoice is flagged in the
-  audit log, not recorded.
+  *billed*. Stripe refunds and lost disputes are recorded as negative payments (so the
+  invoice owes again); open disputes are flagged on the owner's Dashboard. A payment in a
+  different currency than the invoice is flagged in the audit log, not recorded.
+  Not handled: the *Stripe fee* on a refunded/disputed charge, a refund of a payment
+  made outside this app (ignored), and a card payment's own processing fees.
 - The resolver panel and accept route exist in the authenticated web UI only; there
   is no JSON endpoint for them (the JSON API itself now requires a login).
 - FX differences and per-party payment history are not yet used as evidence.

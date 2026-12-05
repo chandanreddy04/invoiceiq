@@ -284,5 +284,8 @@ def delete_invoice(db: Session, invoice: Invoice) -> None:
     from app.services import document_service, on_account_service
     document_service.delete_for_invoice(db, invoice)     # its original document goes with it
     on_account_service.remove_applications_for_invoice(db, invoice.id)   # credit that paid it becomes available again
+    from app.models.models import StripeDispute, StripePayment
+    db.query(StripeDispute).filter(StripeDispute.invoice_id == invoice.id).delete()    # nothing may point at a deleted invoice
+    db.query(StripePayment).filter(StripePayment.invoice_id == invoice.id).delete()
     db.delete(invoice)
     db.commit()
