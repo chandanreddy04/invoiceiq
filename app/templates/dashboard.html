@@ -4,6 +4,19 @@
 <h1>📊 Dashboard</h1>
 <p>Maple Street Bakery Supply Co.</p>
 
+{% if backup %}
+<div class="flash {{ '' if backup.stale else 'success' }}" style="{% if backup.stale %}background:#fff3cd;color:#856404;{% endif %} display:flex; align-items:center; gap:1rem; flex-wrap:wrap;">
+    <span>
+        💾 <strong>Backup:</strong>
+        {% if backup.last is none %}no backup has ever been downloaded. Everything - invoices, payments, original documents - lives in one database; keep a copy.
+        {% elif backup.stale %}last downloaded {{ backup.days_ago }} days ago (more than {{ backup.stale_after_days }}). A free cloud database expires; keep a recent copy.
+        {% else %}last downloaded {{ backup.last.strftime('%Y-%m-%d %H:%M') }} UTC ({{ backup.days_ago }} day{{ '' if backup.days_ago == 1 else 's' }} ago).{% endif %}
+    </span>
+    <form method="post" action="/web/backup/download" style="display:inline; margin:0;"><button type="submit" style="margin:0;">⬇️ Download a backup</button></form>
+</div>
+<p class="confidence" style="margin-top:-0.5rem;">The backup holds every financial record and the login password hashes - store it securely. To load one into an empty database: <code>python scripts/restore_backup.py &lt;file&gt;</code>.</p>
+{% endif %}
+
 <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:1rem; margin:1.5rem 0;">
     <div style="border:1px solid #ddd; border-radius:6px; padding:1rem;">
         <div style="font-size:0.85em; color:#666;">Total invoices</div>

@@ -2159,3 +2159,53 @@ def test_the_page_does_not_warn_when_both_agree(client):
     _seed_bundle(client)
     html = client.get("/web/reconciliation").text
     assert "Resolver: proposal" in html and "does not support this suggestion" not in html
+
+
+# --- Database backup (owner-only) ------------------------------------------------
+
+def test_the_owner_downloads_a_backup_zip_and_it_is_audited(client):
+    import io, json, zipfile
+    from app.models.models import AuditLog
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    _seed_bundle(client)
+
+    resp = client.post("/web/backup/download")
+
+    assert resp.status_code == 200 and resp.headers["content-type"] == "application/zip"
+    assert resp.headers["content-disposition"].startswith('attachment; filename="invoiceiq-backup-')
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+        manifest = json.loads(zf.read("manifest.json"))
+    assert manifest["tables"]["invoices"] == 3 and manifest["tables"]["users"] == 2
+    db = client.session_factory()
+    assert db.query(AuditLog).filter(AuditLog.action == "backup_download", AuditLog.performed_by == OWNER_EMAIL).count() == 1
+    db.close()
+
+
+def test_a_bookkeeper_cannot_download_a_backup(client):
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    resp = client.post("/web/backup/download")
+    assert resp.status_code == 403 and resp.headers["content-type"].startswith("application/json")
+
+
+def test_downloading_a_backup_requires_login(client):
+    resp = client.post("/web/backup/download", follow_redirects=False)
+    assert resp.status_code in (302, 303, 307) and "login" in resp.headers["location"]
+
+
+def test_a_backup_is_not_available_as_a_get(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    assert client.get("/web/backup/download").status_code == 405
+
+
+def test_the_dashboard_nags_the_owner_about_backups_and_goes_quiet_after_one(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    assert "no backup has ever been downloaded" in client.get("/web/dashboard").text
+    client.post("/web/backup/download")
+    page = client.get("/web/dashboard").text
+    assert "no backup has ever been downloaded" not in page and "last downloaded" in page
+
+
+def test_the_dashboard_shows_a_bookkeeper_no_backup_controls(client):
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    page = client.get("/web/dashboard").text
+    assert "Download a backup" not in page and "no backup has ever" not in page

@@ -36,7 +36,7 @@ from app.models.models import (
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
-from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service
+from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services.validation_service import InvoiceValidationError
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
@@ -192,7 +192,33 @@ def web_logout():
 @router.get("/dashboard", response_class=HTMLResponse)
 def web_dashboard(request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     stats = invoice_tools.get_dashboard_stats(db, DEFAULT_ORG_ID)
-    return templates.TemplateResponse("dashboard.html", {"request": request, "stats": stats, "current_user": current_user})
+    backup = backup_service.backup_status(db) if current_user.role == UserRole.owner else None
+    return templates.TemplateResponse("dashboard.html", {"request": request, "stats": stats, "backup": backup, "current_user": current_user})
+
+
+@router.post("/backup/download")
+def web_download_backup(db: Session = Depends(get_db), current_user: User = Depends(require_owner)):
+    """Owner-only: the whole database plus every stored document, as one ZIP
+    (see backup_service for what it holds and why it is sensitive). A POST,
+    not a link, so a prefetching browser or a pasted URL can never trigger
+    an export. Each download is audit-logged and is what the Dashboard's
+    "last backup" reads."""
+    archive = backup_service.create_backup(db)
+    size = archive.seek(0, 2)
+    archive.seek(0)
+    backup_service.record_backup(db, current_user.email, size)
+
+    def chunks():
+        try:
+            while block := archive.read(1024 * 1024):
+                yield block
+        finally:
+            archive.close()
+
+    stamp = utcnow_naive().strftime("%Y-%m-%d-%H%M")
+    return StreamingResponse(chunks(), media_type="application/zip", headers={
+        "Content-Disposition": f'attachment; filename="invoiceiq-backup-{stamp}.zip"', "Content-Length": str(size),
+    })
 
 
 # --- Invoices --------------------------------------------------------------
