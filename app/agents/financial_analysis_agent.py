@@ -449,6 +449,9 @@ def _correct_ranking_intent(question: str, intent: QueryIntent) -> QueryIntent:
 _SHOW_WORDS = re.compile(r"\b(show|list|find|which|display|give me)\b", re.IGNORECASE)
 _ALL_WORDS = re.compile(r"\b(all|every|everything|each)\b", re.IGNORECASE)
 _MONEY = r"\$?\s?(\d[\d,]*(?:\.\d+)?)"
+# "What does X still owe?" is about MONEY outstanding, not the "unpaid" label: a part-paid invoice
+# still owes. Small models read it as payment_status="unpaid" and silently drop the part-paid ones.
+_OWE_WORDS = re.compile(r"\b(owe|owes|owed|owing|outstanding)\b", re.IGNORECASE)
 _MIN_AMOUNT = re.compile(r"\b(?:over|above|more than|greater than|at least|exceeding)\s+" + _MONEY, re.IGNORECASE)
 _MAX_AMOUNT = re.compile(r"\b(?:under|below|less than|at most|no more than)\s+" + _MONEY, re.IGNORECASE)
 
@@ -604,8 +607,21 @@ def answer_question(db: Session, org_id: int, question: str) -> dict:
         if notes:
             status = "adjusted"
 
+    # A list question about what is owed (and not itself naming a status) means
+    # "anything with a balance left", whatever status filter the model chose.
+    only_owing = bool(
+        status != "fallback" and not (intent.wants_summary or intent.wants_aggregate)
+        and _OWE_WORDS.search(question) and not _status_words(question.lower())
+    )
+    if only_owing and intent.payment_status:
+        notes.append(
+            "Included part-paid invoices: \"owe\" means money still outstanding, not only invoices with nothing paid."
+        )
+        status = "adjusted"
+        intent = intent.model_copy(update={"payment_status": None})
+
     if status != "fallback" and not (
-        intent.wants_aggregate or intent.wants_summary or _has_filters(intent) or _ALL_WORDS.search(question)
+        intent.wants_aggregate or intent.wants_summary or _has_filters(intent) or only_owing or _ALL_WORDS.search(question)
     ):
         return {
             "question": question, "intent": intent.model_dump(), "answer": _UNCLEAR_ANSWER, "result_count": 0,
@@ -636,6 +652,8 @@ def answer_question(db: Session, org_id: int, question: str) -> dict:
             risky_only=intent.risky_only,
         )
         balance_service.with_balance_due(db, results)      # so the list can say what is still owed
+        if only_owing:
+            results = balance_service.open_invoices(db, results)    # same "still owes" rule as the summary
 
     if intent.wants_aggregate and intent.aggregate_by:
         result_count = sum(len(rows) for rows in results.values())
@@ -644,12 +662,23 @@ def answer_question(db: Session, org_id: int, question: str) -> dict:
     else:
         result_count = len(results)
 
+    answer = format_answer(intent, results)
+    interpretation = [] if status == "fallback" else describe_intent(intent)
+    if only_owing:
+        who = f" on {intent.party_name}'s invoices" if intent.party_name else ""
+        if not results:
+            answer = f"Nothing is still owed{who}."
+        elif intent.party_name:
+            # one party: a single total answers "how much" (never summed across currencies)
+            answer += f"\nTotal still owed{who}: {invoice_tools.format_money_by_currency(invoice_tools.balances_by_currency(results))}."
+        interpretation = [p for p in interpretation if p != "No filters - every invoice"] + ["money still owed (includes part-paid)"]
+
     return {
         "question": question,
         "intent": intent.model_dump(),
-        "answer": format_answer(intent, results),
+        "answer": answer,
         "result_count": result_count,
         "status": status,
         "notes": notes,
-        "interpretation": [] if status == "fallback" else describe_intent(intent),
+        "interpretation": interpretation,
     }
