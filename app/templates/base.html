@@ -5,8 +5,9 @@
     <title>{% block title %}InvoiceIQ{% endblock %}</title>
     <style>
         body { font-family: system-ui, sans-serif; max-width: 1400px; margin: 2rem auto; padding: 0 1.5rem; color: #1a1a1a; }
-        nav { display: flex; flex-wrap: wrap; gap: 0.75rem 1.5rem; padding-bottom: 1rem; border-bottom: 1px solid #ddd; margin-bottom: 1.5rem; }
-        nav a { text-decoration: none; color: #2a5db0; font-weight: 600; white-space: nowrap; }
+        nav { display: flex; flex-wrap: wrap; gap: 0.35rem 0.5rem; padding: 0.6rem 0.75rem; background: #1f3a5f; border-radius: 6px; margin-bottom: 1.5rem; }
+        nav a { text-decoration: none; color: #fff; font-weight: 600; white-space: nowrap; padding: 0.35rem 0.6rem; border-radius: 4px; }
+        nav a:hover, nav a:focus-visible { background: #35598c; }
         table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
         th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #eee; }
         th { background: #f7f7f7; }
@@ -54,7 +55,7 @@
         <a href="/web/approvals">✅ Approvals</a>
         <a href="/web/agent-activity">🤖 Agent Activity</a>
         <a href="/web/audit-log">📜 Audit Log</a>
-        {% if current_user and current_user.role.value == "owner" %}<a href="/web/users">👥 Users</a>{% endif %}
+        {% if current_user and current_user.role.value == "owner" %}<a href="/web/users">🔑 Users</a>{% endif %}
         <a href="/docs">🔧 API Docs</a>
     </nav>
     {% if error %}<div class="flash error">{{ error }}</div>{% endif %}
