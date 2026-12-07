@@ -13,6 +13,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.models.models import Invoice, InvoiceDirection, PaymentStatus, Vendor, Customer, InvoiceItem
+from app.services import balance_service
 
 RISKY_THRESHOLD = Decimal("0.5")  # same bar the Dashboard's "Suspicious" tile uses
 
@@ -164,6 +165,16 @@ def check_duplicate_invoice(
     return query.first()
 
 
+def balances_by_currency(invoices: list[Invoice]) -> dict[str, Decimal]:
+    """Like totals_by_currency() but sums what is still OWED (payments and
+    credit notes netted out) - the right number for anything labelled
+    outstanding, overdue or due. See balance_service."""
+    totals: dict[str, Decimal] = {}
+    for inv in invoices:
+        totals[inv.currency] = totals.get(inv.currency, Decimal("0")) + balance_service.balance_due(inv)
+    return totals
+
+
 def totals_by_currency(invoices: list[Invoice]) -> dict[str, Decimal]:
     """Sums Invoice.total grouped by currency - never mix a $100 invoice
     and a €100 invoice into one meaningless "$200" figure. Real bug found
@@ -178,19 +189,19 @@ def totals_by_currency(invoices: list[Invoice]) -> dict[str, Decimal]:
 
 def generate_financial_summary(db: Session, org_id: int) -> dict:
     all_invoices = db.query(Invoice).filter(Invoice.organization_id == org_id).all()
-    incoming = [i for i in all_invoices if i.direction == InvoiceDirection.incoming]
-    outgoing = [i for i in all_invoices if i.direction == InvoiceDirection.outgoing]
-
-    def unpaid(invoices):
-        return [i for i in invoices if i.payment_status != PaymentStatus.paid]
-
-    overdue = [i for i in all_invoices if i.due_date < date.today() and i.payment_status != PaymentStatus.paid]
+    # "Outstanding" and "overdue" mean money still owed: what was billed
+    # minus recorded payments and credit notes. Summing original totals
+    # overstated both for any part-paid or credited invoice.
+    open_ones = balance_service.open_invoices(db, all_invoices)
+    incoming = [i for i in open_ones if i.direction == InvoiceDirection.incoming]
+    outgoing = [i for i in open_ones if i.direction == InvoiceDirection.outgoing]
+    overdue = [i for i in open_ones if i.due_date < date.today()]
 
     return {
-        "total_payable_outstanding_by_currency": totals_by_currency(unpaid(incoming)),
-        "total_receivable_outstanding_by_currency": totals_by_currency(unpaid(outgoing)),
+        "total_payable_outstanding_by_currency": balances_by_currency(incoming),
+        "total_receivable_outstanding_by_currency": balances_by_currency(outgoing),
         "count_overdue": len(overdue),
-        "overdue_total_by_currency": totals_by_currency(overdue),
+        "overdue_total_by_currency": balances_by_currency(overdue),
         "count_invoices": len(all_invoices),
     }
 
@@ -212,7 +223,7 @@ AGING_BUCKETS = [("0-30", 0, 30), ("31-60", 31, 60), ("61-90", 61, 90), ("90+", 
 def compute_aging_report(overdue_invoices: list[Invoice]) -> list[dict]:
     """Standard AR/AP aging breakdown: how many overdue invoices fall into
     each days-overdue bucket, and how much they total (per currency -
-    see totals_by_currency). Bucketed by days overdue rather than a
+    see balances_by_currency - what is still owed, not the original total). Bucketed by days overdue rather than a
     single "overdue" flag, since a 5-day-late invoice and a 120-day-late
     one need very different attention."""
     today = date.today()
@@ -225,7 +236,7 @@ def compute_aging_report(overdue_invoices: list[Invoice]) -> list[dict]:
         buckets.append({
             "label": label,
             "count": len(in_bucket),
-            "total_by_currency": totals_by_currency(in_bucket),
+            "total_by_currency": balances_by_currency(in_bucket),
         })
     return buckets
 
@@ -242,9 +253,7 @@ def get_dashboard_stats(db: Session, org_id: int) -> dict:
 
     paid = [i for i in all_invoices if i.payment_status == PaymentStatus.paid]
     suspicious = [i for i in all_invoices if i.risk_score is not None and float(i.risk_score) >= 0.5]
-    overdue_invoices = [
-        i for i in all_invoices if i.due_date < date.today() and i.payment_status != PaymentStatus.paid
-    ]
+    overdue_invoices = [i for i in balance_service.open_invoices(db, all_invoices) if i.due_date < date.today()]
     # ApprovalRequest has no org_id column - fine for a single-organization
     # demo, would need scoping if this became multi-tenant.
     pending_approvals = db.query(ApprovalRequest).filter(ApprovalRequest.status == "pending").count()

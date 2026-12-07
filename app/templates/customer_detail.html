@@ -15,6 +15,29 @@
     </div>
 </div>
 
+{% if credits %}
+<h3>On-account credit</h3>
+<p class="confidence">Money received from {{ "this customer" if customer is defined else "this vendor" }} that is not attached to an invoice yet. Apply it from an open invoice's page{% if is_owner %}, or record that it was refunded{% endif %}.</p>
+<table>
+    <tr><th>Received</th><th>Amount</th><th>Applied</th><th>Refunded</th><th>Available</th><th>Note</th>{% if is_owner %}<th></th>{% endif %}</tr>
+    {% for row in credits %}
+    <tr>
+        <td>{{ row.credit.created_at.strftime("%Y-%m-%d") }}</td>
+        <td>{{ row.credit.amount }} {{ row.credit.currency }}</td>
+        <td>{{ row.credit.applications|sum(attribute="amount") }}</td>
+        <td>{{ row.credit.refunded_amount }}</td>
+        <td><strong>{{ row.available }} {{ row.credit.currency }}</strong></td>
+        <td class="confidence">{{ row.credit.note or "" }}</td>
+        {% if is_owner %}<td>{% if row.available > 0 %}
+            <form method="post" action="/web/credits/{{ row.credit.id }}/refund" style="display:inline;" onsubmit="return confirm('Record that this amount was refunded to them? This does not send any money - do that outside the app first.');">
+                <input type="number" step="0.01" name="amount" max="{{ row.available }}" value="{{ row.available }}" style="width:7em;display:inline-block;" required>
+                <button type="submit" class="secondary" style="margin-top:0;font-size:0.85em;">Record refund</button>
+            </form>{% endif %}</td>{% endif %}
+    </tr>
+    {% endfor %}
+</table>
+{% endif %}
+
 <h3>All invoices to this customer</h3>
 {% if invoices %}
 <table>

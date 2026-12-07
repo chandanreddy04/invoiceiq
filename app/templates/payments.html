@@ -25,13 +25,13 @@ function streamPaymentNarration() {
 <h3>Recommended payment order</h3>
 {% if result.recommended %}
 <table>
-    <tr><th>Priority</th><th>Invoice #</th><th>Vendor</th><th>Total</th><th>Due date</th></tr>
+    <tr><th>Priority</th><th>Invoice #</th><th>Vendor</th><th>Owed</th><th>Due date</th></tr>
     {% for inv in result.recommended %}
     <tr>
         <td>{{ loop.index }}</td>
         <td><a href="/web/invoices/{{ inv.id }}">{{ inv.invoice_number }}</a></td>
         <td>{{ inv.vendor.name if inv.vendor else "-" }}</td>
-        <td>{{ inv.total }} {{ inv.currency }}</td>
+        <td>{{ inv.balance_due }} {{ inv.currency }}{% if inv.balance_due != inv.total %} <span class="confidence">(of {{ inv.total }})</span>{% endif %}</td>
         <td>{{ inv.due_date }}</td>
     </tr>
     {% endfor %}
@@ -43,12 +43,12 @@ function streamPaymentNarration() {
 {% if result.held_for_review %}
 <h3>⚠️ Held back - fraud review needed first</h3>
 <table>
-    <tr><th>Invoice #</th><th>Vendor</th><th>Total</th><th>Risk</th></tr>
+    <tr><th>Invoice #</th><th>Vendor</th><th>Owed</th><th>Risk</th></tr>
     {% for inv in result.held_for_review %}
     <tr>
         <td><a href="/web/invoices/{{ inv.id }}">{{ inv.invoice_number }}</a></td>
         <td>{{ inv.vendor.name if inv.vendor else "-" }}</td>
-        <td>{{ inv.total }} {{ inv.currency }}</td>
+        <td>{{ inv.balance_due }} {{ inv.currency }}{% if inv.balance_due != inv.total %} <span class="confidence">(of {{ inv.total }})</span>{% endif %}</td>
         <td>{{ (inv.risk_score|float * 100)|round }}%</td>
     </tr>
     {% endfor %}

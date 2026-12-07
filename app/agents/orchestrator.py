@@ -23,6 +23,7 @@ import uuid
 from sqlalchemy.orm import Session
 
 from app.models.models import Invoice, AgentLog
+from app.services import resolver_case_service
 from app.agents import fraud_risk_agent, classification_agent, financial_analysis_agent, collections_agent, payment_ap_agent, reconciliation_agent, cash_application_agent
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,26 @@ def run_invoice_pipeline(db: Session, invoice: Invoice) -> str:
     return task_id
 
 
+def run_invoice_recheck(db: Session, invoice: Invoice, previous_status) -> str:
+    """The invoice pipeline's counterpart for an EDIT: re-assess risk (which
+    may escalate the invoice to review, never quietly clear it - see
+    fraud_risk_agent.run_fraud_recheck) and classify any line items that
+    do not have a category yet. Called by invoice_service.update_invoice
+    only when something material actually changed."""
+    task_id = str(uuid.uuid4())[:8]
+    _log_step(
+        db, task_id, invoice.id, "fraud_risk_agent",
+        lambda: fraud_risk_agent.run_fraud_recheck(db, invoice, previous_status) and "re-assessed after edit",
+        input_summary=f"EDIT of invoice #{invoice.invoice_number}, total={invoice.total}, was {previous_status.value}",
+    )
+    _log_step(
+        db, task_id, invoice.id, "classification_agent",
+        lambda: classification_agent.run_classification(db, invoice, only_uncategorized=True),
+        input_summary=f"{sum(1 for i in invoice.items if not i.category)} uncategorized line item(s) after edit",
+    )
+    return task_id
+
+
 def route_query(db: Session, org_id: int, question: str) -> dict:
     """The second kind of task the Orchestrator handles: an open-ended
     English question instead of a new-invoice event. Routing here is
@@ -92,7 +113,10 @@ def route_query(db: Session, org_id: int, question: str) -> dict:
         lambda: financial_analysis_agent.answer_question(db, org_id, question),
         input_summary=question[:200],
     )
-    return result or {"question": question, "answer": "The assistant is unavailable right now.", "result_count": 0}
+    return result or {
+        "question": question, "intent": {}, "answer": "The assistant hit an error and could not answer this question. Nothing was changed; please try again.",
+        "result_count": 0, "status": "error", "notes": ["The assistant failed while handling this question (details are in Agent Activity)."], "interpretation": [],
+    }
 
 
 def run_collections_scan(db: Session, org_id: int) -> dict:
@@ -160,3 +184,20 @@ def run_cash_application_scan(db: Session, org_id: int) -> dict:
         summarize=lambda r: f"{r['proposed']} allocation(s) proposed",
     )
     return result or {"scanned": 0, "proposed": 0}
+
+
+def run_resolver_scan(db: Session, org_id: int) -> dict:
+    """The seventh kind of task the Orchestrator handles: explaining (and,
+    where the evidence is clear, proposing a resolution for) every bank
+    transaction the two agents above left unmatched. Runs last on the
+    Reconciliation page load - it reads what Reconciliation and Cash
+    Application have already settled. Scripted, no LLM; see
+    reconciliation_resolver's docstring."""
+    task_id = str(uuid.uuid4())[:8]
+    result = _log_step(
+        db, task_id, None, "reconciliation_resolver",
+        lambda: resolver_case_service.run_resolver_scan(db, org_id),
+        input_summary=f"org #{org_id}: explain still-unmatched bank transactions",
+        summarize=lambda r: f"{r['proposals']} proposal(s), {r['needs_review']} need review",
+    )
+    return result or {"scanned": 0, "proposals": 0, "needs_review": 0}

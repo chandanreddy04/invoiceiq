@@ -14,6 +14,7 @@ disagreeing about a default value.
 """
 
 import os
+from decimal import Decimal
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -22,6 +23,11 @@ load_dotenv()  # populates os.environ from a .env file if one exists; a no-op ot
 
 APP_NAME = os.getenv("APP_NAME", "InvoiceIQ")
 APP_ENV = os.getenv("APP_ENV", "development")
+
+# Replace the seeded logins' published passwords on a real deployment. Applied at
+# startup to existing users too - see app/security/accounts.py. Unset = unchanged.
+OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "")
+BOOKKEEPER_PASSWORD = os.getenv("BOOKKEEPER_PASSWORD", "")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./data/invoiceiq.db")
@@ -117,6 +123,17 @@ UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "./data/invoices"))
 MAX_UPLOAD_SIZE_MB = int(os.getenv("MAX_UPLOAD_SIZE_MB", "10"))
 MAX_UPLOAD_SIZE_BYTES = MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
+# Reconciliation resolver policy (see app/services/reconciliation_resolver.py).
+# How far a bank payment may fall short of an invoice's remaining balance
+# and still be read as a bank fee or early-payment discount rather than a
+# partial payment: the gap must be BOTH at most this many currency units
+# AND at most this percent of what is still owed. These are starting
+# defaults, not accounting facts - set them to what your bank and your
+# customers' terms actually produce. The resolver only ever flags such a
+# gap for a human; it never writes it off.
+RESOLVER_MAX_FEE_AMOUNT = Decimal(os.getenv("RESOLVER_MAX_FEE_AMOUNT", "25.00"))
+RESOLVER_MAX_FEE_PERCENT = Decimal(os.getenv("RESOLVER_MAX_FEE_PERCENT", "3.0"))
+
 LOG_DIR = Path(os.getenv("LOG_DIR", "./logs"))
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
 
@@ -128,3 +145,27 @@ def ensure_runtime_directories() -> None:
     once at application startup."""
     for directory in (DATA_DIR, UPLOAD_DIR, LOG_DIR):
         directory.mkdir(parents=True, exist_ok=True)
+
+
+# Resolver integration (step 5). Accepting a resolver proposal moves money,
+# so above this amount only an owner may click Accept (a bookkeeper can
+# still see the proposal). The page-load scan resolves at most this many of
+# the newest unmatched transactions - it is scripted and cheap, but a
+# statement with thousands of unmatched lines should not run on every view.
+RESOLVER_OWNER_APPROVAL_ABOVE = Decimal(os.getenv("RESOLVER_OWNER_APPROVAL_ABOVE", "5000.00"))
+RESOLVER_SCAN_LIMIT = int(os.getenv("RESOLVER_SCAN_LIMIT", "100"))
+
+# Uploaded invoice documents are stored in the DATABASE (see
+# app/services/document_service.py), not on the server's disk: a cloud
+# redeploy wipes the disk, and the database is what survives. A document
+# that was uploaded but never attached to an invoice is deleted after this
+# many days.
+DOCUMENT_ORPHAN_DAYS = int(os.getenv("DOCUMENT_ORPHAN_DAYS", "7"))
+
+# A short payment (bank fee, early-payment discount) may be written off by an
+# OWNER only when the resolver is at least this sure which invoice it paid.
+RESOLVER_WRITEOFF_MIN_SCORE = float(os.getenv("RESOLVER_WRITEOFF_MIN_SCORE", "0.60"))
+
+# Keeping an overpayment's excess (or money for an invoice not entered yet) on
+# account requires the resolver to be at least this sure whose money it is.
+RESOLVER_ONACCOUNT_MIN_SCORE = float(os.getenv("RESOLVER_ONACCOUNT_MIN_SCORE", "0.60"))

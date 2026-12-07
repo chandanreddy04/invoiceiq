@@ -9,6 +9,8 @@ the same way test_reconciliation_agent.py tests its sibling agent.
 from datetime import date, timedelta
 from decimal import Decimal
 
+import pytest
+
 from app.agents.cash_application_agent import (
     find_split_candidates, find_partial_candidate, propose_allocation,
     apply_allocation, run_cash_application, explain_allocation_with_llm,
@@ -215,3 +217,155 @@ def test_explain_allocation_falls_back_cleanly_when_llm_unavailable(db_session, 
     assert len(single_alloc) == 1
     partial_explanation = explain_allocation_with_llm(single_txn, single_alloc)
     assert "partial payment" in partial_explanation.lower()
+
+
+# ----------------------------------------------------------------------
+# Remaining-balance allocation and apply-time safety (2026-09-06 QA audit)
+# ----------------------------------------------------------------------
+
+def add_payment(db_session, invoice, amount):
+    db_session.add(Payment(invoice_id=invoice.id, amount=Decimal(amount), paid_date=date(2026, 5, 20), status="completed"))
+    invoice.payment_status = PaymentStatus.partially_paid
+    db_session.commit()
+
+
+def allocations_for(db_session, txn):
+    return db_session.query(SuggestedAllocation).filter(SuggestedAllocation.bank_transaction_id == txn.id).all()
+
+
+def test_split_is_built_from_remaining_balances_not_original_totals(db_session, org, customer):
+    inv_a = make_invoice(db_session, org, customer, Decimal("100.00"), date(2026, 6, 1), number="INV-A")
+    inv_b = make_invoice(db_session, org, customer, Decimal("250.00"), date(2026, 6, 1), number="INV-B")
+    add_payment(db_session, inv_a, "80.00")  # only 20 left on INV-A
+    txn = make_txn(db_session, org, Decimal("270.00"))
+
+    propose_allocation(db_session, org.id, txn)
+    db_session.commit()
+
+    by_invoice = {a.invoice_id: a.amount for a in allocations_for(db_session, txn)}
+    assert by_invoice == {inv_a.id: Decimal("20.00"), inv_b.id: Decimal("250.00")}
+
+
+def test_split_no_longer_matches_on_original_totals(db_session, org, customer):
+    inv_a = make_invoice(db_session, org, customer, Decimal("100.00"), date(2026, 6, 1), number="INV-A")
+    make_invoice(db_session, org, customer, Decimal("250.00"), date(2026, 6, 1), number="INV-B")
+    add_payment(db_session, inv_a, "80.00")
+    txn = make_txn(db_session, org, Decimal("350.00"))  # 100 + 250 - but 80 of it is already paid
+
+    assert find_split_candidates(db_session, org.id, txn) is None
+
+
+def test_partial_never_proposes_more_than_is_still_owed(db_session, org, customer):
+    """The audit's reproduction: 50 proposed against an invoice with only 20 left."""
+    invoice = make_invoice(db_session, org, customer, Decimal("100.00"), date(2026, 6, 1))
+    add_payment(db_session, invoice, "80.00")
+    txn = make_txn(db_session, org, Decimal("50.00"))
+
+    assert find_partial_candidate(db_session, org.id, txn) is None
+
+
+def test_partial_minimum_fraction_is_of_what_is_still_owed(db_session, org, customer):
+    invoice = make_invoice(db_session, org, customer, Decimal("1000.00"), date(2026, 6, 1))
+    add_payment(db_session, invoice, "900.00")  # 100 left; 10% of that is 10
+    too_small = make_txn(db_session, org, Decimal("9.99"))
+    big_enough = make_txn(db_session, org, Decimal("10.00"))
+
+    assert find_partial_candidate(db_session, org.id, too_small) is None
+    assert find_partial_candidate(db_session, org.id, big_enough).id == invoice.id
+
+
+@pytest.mark.parametrize("blocked", [InvoiceStatus.rejected, InvoiceStatus.pending_review])
+def test_blocked_invoice_is_left_out_of_a_split(db_session, org, customer, blocked):
+    inv_a = make_invoice(db_session, org, customer, Decimal("100.00"), date(2026, 6, 1), number="INV-A")
+    make_invoice(db_session, org, customer, Decimal("250.00"), date(2026, 6, 1), number="INV-B")
+    inv_a.invoice_status = blocked
+    db_session.commit()
+
+    # 100 + 250 only sums to 350 if the blocked invoice is counted.
+    assert find_split_candidates(db_session, org.id, make_txn(db_session, org, Decimal("350.00"))) is None
+
+
+@pytest.mark.parametrize("blocked", [InvoiceStatus.rejected, InvoiceStatus.pending_review])
+def test_blocked_invoice_is_never_a_partial_candidate(db_session, org, customer, blocked):
+    invoice = make_invoice(db_session, org, customer, Decimal("500.00"), date(2026, 6, 1))
+    invoice.invoice_status = blocked
+    db_session.commit()
+
+    assert find_partial_candidate(db_session, org.id, make_txn(db_session, org, Decimal("100.00"))) is None
+
+
+def test_apply_allocation_final_instalment_marks_paid(db_session, org, customer):
+    invoice = make_invoice(db_session, org, customer, Decimal("100.00"), date(2026, 6, 1))
+    add_payment(db_session, invoice, "80.00")
+    txn = make_txn(db_session, org, Decimal("20.00"))
+    db_session.add(SuggestedAllocation(bank_transaction_id=txn.id, invoice_id=invoice.id, amount=Decimal("20.00"), kind="partial"))
+    db_session.commit()
+
+    assert apply_allocation(db_session, txn) is True
+    db_session.commit()
+
+    db_session.refresh(invoice)
+    assert invoice.payment_status == PaymentStatus.paid
+
+
+def test_apply_allocation_partial_against_a_part_paid_invoice_stays_partially_paid(db_session, org, customer):
+    invoice = make_invoice(db_session, org, customer, Decimal("1000.00"), date(2026, 6, 1))
+    add_payment(db_session, invoice, "300.00")
+    txn = make_txn(db_session, org, Decimal("200.00"))
+    db_session.add(SuggestedAllocation(bank_transaction_id=txn.id, invoice_id=invoice.id, amount=Decimal("200.00"), kind="partial"))
+    db_session.commit()
+
+    assert apply_allocation(db_session, txn) is True
+    db_session.commit()
+
+    db_session.refresh(invoice)
+    assert invoice.payment_status == PaymentStatus.partially_paid  # 500 paid of 1000
+
+
+def test_apply_refuses_a_stale_proposal_and_writes_nothing(db_session, org, customer):
+    """A proposal can go stale between being shown and being clicked: here
+    another payment lands first, so the proposed 350 no longer fits."""
+    invoice = make_invoice(db_session, org, customer, Decimal("1000.00"), date(2026, 6, 1))
+    txn = make_txn(db_session, org, Decimal("350.00"))
+    propose_allocation(db_session, org.id, txn)
+    db_session.commit()
+    assert len(allocations_for(db_session, txn)) == 1
+
+    add_payment(db_session, invoice, "800.00")  # only 200 left now
+
+    assert apply_allocation(db_session, txn) is False
+    db_session.commit()
+
+    assert db_session.query(Payment).filter(Payment.bank_transaction_id == txn.id).count() == 0
+    assert txn.status == "unmatched"
+    assert allocations_for(db_session, txn) == []  # cleared; the next scan re-derives a fresh one
+
+
+def test_apply_refuses_when_an_invoice_was_rejected_after_proposal(db_session, org, customer):
+    invoice = make_invoice(db_session, org, customer, Decimal("1000.00"), date(2026, 6, 1))
+    txn = make_txn(db_session, org, Decimal("300.00"))
+    propose_allocation(db_session, org.id, txn)
+    db_session.commit()
+
+    invoice.invoice_status = InvoiceStatus.rejected
+    db_session.commit()
+
+    assert apply_allocation(db_session, txn) is False
+    assert db_session.query(Payment).filter(Payment.bank_transaction_id == txn.id).count() == 0
+
+
+def test_apply_split_is_all_or_nothing(db_session, org, customer):
+    inv_a = make_invoice(db_session, org, customer, Decimal("100.00"), date(2026, 6, 1), number="INV-A")
+    inv_b = make_invoice(db_session, org, customer, Decimal("250.00"), date(2026, 6, 1), number="INV-B")
+    txn = make_txn(db_session, org, Decimal("350.00"))
+    propose_allocation(db_session, org.id, txn)
+    db_session.commit()
+
+    add_payment(db_session, inv_b, "100.00")  # INV-B can now only take 150, not its proposed 250
+
+    assert apply_allocation(db_session, txn) is False
+    db_session.commit()
+
+    db_session.refresh(inv_a)
+    assert inv_a.payment_status == PaymentStatus.unpaid  # INV-A's share was NOT applied on its own
+    assert db_session.query(Payment).filter(Payment.bank_transaction_id == txn.id).count() == 0

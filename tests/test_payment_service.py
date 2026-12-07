@@ -125,3 +125,281 @@ def test_verify_webhook_raises_when_secret_not_configured(monkeypatch):
     monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "")
     with pytest.raises(payment_service.PaymentServiceError, match="not configured"):
         payment_service.verify_and_parse_webhook(b"{}", "some-sig")
+
+
+
+# --- recording a paid Checkout session (record_checkout_payment) --------------
+
+from app.models.models import AuditLog, CreditNote, Payment, StripePayment
+
+
+@pytest.fixture
+def outgoing(db_session, org, customer):
+    inv = make_outgoing_invoice(organization_id=org.id, customer_id=customer.id)
+    db_session.add(inv)
+    db_session.commit()
+    return inv
+
+
+def session(invoice, **over):
+    base = {
+        "id": "cs_1", "payment_status": "paid", "amount_total": 10000, "currency": "usd",
+        "metadata": {"invoice_id": str(invoice.id), "amount_due": "100.00"},
+    }
+    base.update(over)
+    return base
+
+
+def test_full_payment_records_a_payment_row_and_marks_paid(db_session, outgoing):
+    assert payment_service.record_checkout_payment(db_session, session(outgoing)) == "recorded"
+    db_session.refresh(outgoing)
+    assert outgoing.payment_status == PaymentStatus.paid
+    pay = db_session.query(Payment).one()
+    assert (pay.amount, pay.method, pay.invoice_id) == (Decimal("100.00"), "stripe", outgoing.id)
+    assert db_session.query(StripePayment).one().payment_id == pay.id
+
+
+def test_a_payment_below_what_is_owed_is_partial(db_session, outgoing):
+    payment_service.record_checkout_payment(db_session, session(outgoing, amount_total=4000))
+    db_session.refresh(outgoing)
+    assert outgoing.payment_status == PaymentStatus.partially_paid
+
+
+def test_what_counts_as_owed_includes_earlier_payments_and_credits(db_session, outgoing):
+    db_session.add(Payment(invoice_id=outgoing.id, amount=Decimal("60.00"), paid_date=date.today(), status="completed"))
+    db_session.add(CreditNote(organization_id=outgoing.organization_id, invoice_id=outgoing.id, credit_note_number="CN-1",
+                              reason="t", amount=Decimal("10.00"), currency="USD", created_by="t"))
+    db_session.commit()
+    payment_service.record_checkout_payment(db_session, session(outgoing, amount_total=3000))   # exactly the 30.00 left
+    db_session.refresh(outgoing)
+    assert outgoing.payment_status == PaymentStatus.paid
+
+
+def test_an_unpaid_session_changes_nothing(db_session, outgoing):
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, payment_status="unpaid")) == "not_paid"
+    db_session.refresh(outgoing)
+    assert outgoing.payment_status == PaymentStatus.unpaid and db_session.query(Payment).count() == 0
+
+
+def test_the_same_session_twice_is_recorded_once(db_session, outgoing):
+    assert payment_service.record_checkout_payment(db_session, session(outgoing)) == "recorded"
+    assert payment_service.record_checkout_payment(db_session, session(outgoing)) == "duplicate"
+    assert db_session.query(Payment).count() == 1
+
+
+def test_a_payment_in_another_currency_is_not_recorded_but_is_flagged(db_session, outgoing):
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, currency="eur")) == "currency_mismatch"
+    assert db_session.query(Payment).count() == 0
+    assert db_session.query(AuditLog).filter(AuditLog.action == "stripe_payment_not_recorded").count() == 1
+
+
+def test_money_received_beyond_what_was_owed_is_recorded_and_flagged(db_session, outgoing):
+    """A second checkout, or a credit note issued mid-checkout: the money is real, so it is
+    recorded - and a person is told there is an excess to refund."""
+    payment_service.record_checkout_payment(db_session, session(outgoing, id="cs_a"))
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, id="cs_b")) == "recorded"
+    assert db_session.query(Payment).count() == 2
+    flag = db_session.query(AuditLog).filter(AuditLog.action == "stripe_overpayment").one()
+    assert '"excess": "100.00"' in flag.details_json
+
+
+def test_an_unknown_or_malformed_invoice_reference_is_ignored(db_session, outgoing):
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, metadata={})) == "no_invoice"
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, metadata={"invoice_id": "abc"})) == "no_invoice"
+    assert payment_service.record_checkout_payment(db_session, session(outgoing, metadata={"invoice_id": "999999"})) == "no_invoice"
+    assert db_session.query(Payment).count() == 0
+
+
+def test_a_vendor_bill_can_never_be_paid_by_a_checkout_session(db_session, org, vendor):
+    bill = make_outgoing_invoice(organization_id=org.id, customer_id=None, vendor_id=vendor.id, direction=InvoiceDirection.incoming)
+    db_session.add(bill)
+    db_session.commit()
+    assert payment_service.record_checkout_payment(db_session, session(bill)) == "no_invoice"
+
+
+def test_zero_decimal_currencies_are_not_divided_by_100(db_session, org, customer):
+    inv = make_outgoing_invoice(organization_id=org.id, customer_id=customer.id, currency="JPY", total=Decimal("5000"), subtotal=Decimal("5000"))
+    db_session.add(inv)
+    db_session.commit()
+    payment_service.record_checkout_payment(db_session, session(inv, amount_total=5000, currency="jpy"))
+    assert db_session.query(Payment).one().amount == Decimal("5000")
+
+
+def test_checkout_amount_is_the_balance_still_owed(db_session, outgoing, monkeypatch):
+    monkeypatch.setattr(payment_service, "STRIPE_SECRET_KEY", "sk_test_fake")
+    db_session.add(Payment(invoice_id=outgoing.id, amount=Decimal("80.00"), paid_date=date.today(), status="completed"))
+    db_session.commit()
+    seen = {}
+
+    class FakeSession:
+        url = "https://checkout.stripe.com/x"
+    monkeypatch.setattr(stripe.checkout.Session, "create", staticmethod(lambda **kw: seen.update(kw) or FakeSession()))
+
+    payment_service.create_checkout_session(outgoing, "http://x/ok", "http://x/no")
+
+    assert seen["line_items"][0]["price_data"]["unit_amount"] == 2000
+    assert seen["metadata"]["amount_due"] == "20.00"
+
+
+def test_no_checkout_when_nothing_is_owed(db_session, outgoing, monkeypatch):
+    monkeypatch.setattr(payment_service, "STRIPE_SECRET_KEY", "sk_test_fake")
+    db_session.add(Payment(invoice_id=outgoing.id, amount=Decimal("100.00"), paid_date=date.today(), status="completed"))
+    db_session.commit()
+    with pytest.raises(payment_service.PaymentServiceError):
+        payment_service.create_checkout_session(outgoing, "http://x/ok", "http://x/no")
+
+
+# --- Refunds and disputes: the ledger follows money taken back ------------------------
+
+from app.models.models import StripeDispute
+
+
+def paid_session(invoice, intent="pi_1", session_id="cs_1", amount_total=10000):
+    return {
+        "id": session_id, "payment_status": "paid", "amount_total": amount_total, "currency": "usd",
+        "payment_intent": intent, "metadata": {"invoice_id": str(invoice.id), "amount_due": "100.00"},
+    }
+
+
+def charge(intent="pi_1", refunded=10000, currency="usd"):
+    return {"id": "ch_1", "payment_intent": intent, "amount_refunded": refunded, "currency": currency}
+
+
+def dispute(intent="pi_1", status="needs_response", amount=10000, dispute_id="dp_1", due_by=1_800_000_000):
+    return {
+        "id": dispute_id, "payment_intent": intent, "amount": amount, "currency": "usd", "status": status,
+        "reason": "fraudulent", "evidence_details": {"due_by": due_by},
+    }
+
+
+@pytest.fixture
+def paid_invoice(db_session, outgoing):
+    payment_service.record_checkout_payment(db_session, paid_session(outgoing))
+    db_session.refresh(outgoing)
+    assert outgoing.payment_status == PaymentStatus.paid
+    return outgoing
+
+
+def test_the_payment_intent_is_remembered_so_later_events_can_find_the_payment(db_session, paid_invoice):
+    assert db_session.query(StripePayment).one().payment_intent_id == "pi_1"
+
+
+class TestRefund:
+    def test_a_full_refund_makes_the_invoice_owe_again(self, db_session, paid_invoice):
+        assert payment_service.record_refund(db_session, charge(refunded=10000)) == "recorded"
+        db_session.refresh(paid_invoice)
+        assert paid_invoice.payment_status == PaymentStatus.unpaid
+        from app.services import balance_service
+        assert balance_service.remaining_balance(db_session, paid_invoice) == Decimal("100.00")
+        reversal = db_session.query(Payment).filter(Payment.method == "stripe_refund").one()
+        assert reversal.amount == Decimal("-100.00")
+
+    def test_a_partial_refund_leaves_it_partially_paid(self, db_session, paid_invoice):
+        payment_service.record_refund(db_session, charge(refunded=3000))
+        db_session.refresh(paid_invoice)
+        assert paid_invoice.payment_status == PaymentStatus.partially_paid
+        from app.services import balance_service
+        assert balance_service.remaining_balance(db_session, paid_invoice) == Decimal("30.00")
+
+    def test_a_redelivered_event_records_nothing_more(self, db_session, paid_invoice):
+        payment_service.record_refund(db_session, charge(refunded=3000))
+        assert payment_service.record_refund(db_session, charge(refunded=3000)) == "duplicate"
+        assert db_session.query(Payment).filter(Payment.method == "stripe_refund").count() == 1
+
+    def test_a_second_partial_refund_records_only_the_new_part(self, db_session, paid_invoice):
+        """Stripe reports the CUMULATIVE amount refunded on the charge."""
+        payment_service.record_refund(db_session, charge(refunded=3000))
+        payment_service.record_refund(db_session, charge(refunded=5000))
+        amounts = sorted(p.amount for p in db_session.query(Payment).filter(Payment.method == "stripe_refund"))
+        assert amounts == [Decimal("-30.00"), Decimal("-20.00")] or amounts == [Decimal("-20.00"), Decimal("-30.00")]
+        assert db_session.query(StripePayment).one().reversed_amount == Decimal("50.00")
+
+    def test_a_refund_can_never_exceed_what_was_received(self, db_session, paid_invoice):
+        payment_service.record_refund(db_session, charge(refunded=99999))
+        assert db_session.query(StripePayment).one().reversed_amount == Decimal("100.00")
+
+    def test_a_refund_of_a_payment_made_outside_the_app_is_ignored(self, db_session, paid_invoice):
+        assert payment_service.record_refund(db_session, charge(intent="pi_unknown")) == "unknown_payment"
+        assert db_session.query(Payment).filter(Payment.method == "stripe_refund").count() == 0
+
+    def test_a_refund_is_audit_logged_with_what_the_invoice_now_owes(self, db_session, paid_invoice):
+        payment_service.record_refund(db_session, charge(refunded=4000))
+        row = db_session.query(AuditLog).filter(AuditLog.action == "stripe_refund").one()
+        assert '"amount": "40.00"' in row.details_json and '"invoice_now_owes": "40.00"' in row.details_json
+
+    def test_credit_notes_still_count_after_a_refund(self, db_session, paid_invoice):
+        """Paid 100, then 20 credited and 100 refunded: it owes 80 - not 100, not 0."""
+        db_session.add(CreditNote(organization_id=paid_invoice.organization_id, invoice_id=paid_invoice.id, credit_note_number="CN-1",
+                                  reason="t", amount=Decimal("20.00"), currency="USD", created_by="t"))
+        db_session.commit()
+        payment_service.record_refund(db_session, charge(refunded=10000))
+        db_session.refresh(paid_invoice)
+        from app.services import balance_service
+        assert balance_service.remaining_balance(db_session, paid_invoice) == Decimal("80.00")
+        assert paid_invoice.payment_status == PaymentStatus.partially_paid           # a 20 credit is still applied
+
+
+class TestDispute:
+    def test_an_opened_dispute_is_remembered_but_the_ledger_does_not_move(self, db_session, paid_invoice):
+        assert payment_service.record_dispute_opened(db_session, dispute()) == "recorded"
+        db_session.refresh(paid_invoice)
+        assert paid_invoice.payment_status == PaymentStatus.paid
+        d = db_session.query(StripeDispute).one()
+        assert (d.amount, d.status, d.reason) == (Decimal("100.00"), "needs_response", "fraudulent")
+        assert d.evidence_due_by is not None
+        assert db_session.query(AuditLog).filter(AuditLog.action == "stripe_dispute_opened").count() == 1
+
+    def test_the_same_dispute_twice_is_recorded_once(self, db_session, paid_invoice):
+        payment_service.record_dispute_opened(db_session, dispute())
+        assert payment_service.record_dispute_opened(db_session, dispute()) == "duplicate"
+        assert db_session.query(StripeDispute).count() == 1
+
+    def test_open_disputes_are_listed_soonest_deadline_first(self, db_session, paid_invoice):
+        payment_service.record_dispute_opened(db_session, dispute(dispute_id="dp_late", due_by=1_900_000_000))
+        payment_service.record_dispute_opened(db_session, dispute(dispute_id="dp_soon", due_by=1_800_000_000))
+        assert [r["dispute"].dispute_id for r in payment_service.open_disputes(db_session)] == ["dp_soon", "dp_late"]
+
+    def test_a_lost_dispute_reverses_the_payment(self, db_session, paid_invoice):
+        payment_service.record_dispute_opened(db_session, dispute())
+        assert payment_service.record_dispute_closed(db_session, dispute(status="lost")) == "lost_recorded"
+        db_session.refresh(paid_invoice)
+        assert paid_invoice.payment_status == PaymentStatus.unpaid
+        assert db_session.query(Payment).filter(Payment.method == "stripe_dispute_lost").one().amount == Decimal("-100.00")
+        assert payment_service.open_disputes(db_session) == []
+
+    def test_a_won_dispute_changes_nothing_in_the_ledger(self, db_session, paid_invoice):
+        payment_service.record_dispute_opened(db_session, dispute())
+        assert payment_service.record_dispute_closed(db_session, dispute(status="won")) == "won"
+        db_session.refresh(paid_invoice)
+        assert paid_invoice.payment_status == PaymentStatus.paid and db_session.query(Payment).count() == 1
+        assert payment_service.open_disputes(db_session) == []
+
+    def test_a_lost_dispute_is_reversed_only_once(self, db_session, paid_invoice):
+        payment_service.record_dispute_opened(db_session, dispute())
+        payment_service.record_dispute_closed(db_session, dispute(status="lost"))
+        assert payment_service.record_dispute_closed(db_session, dispute(status="lost")) == "duplicate"
+        assert db_session.query(Payment).filter(Payment.method == "stripe_dispute_lost").count() == 1
+
+    def test_a_dispute_that_closed_without_us_seeing_it_open_is_still_recorded(self, db_session, paid_invoice):
+        assert payment_service.record_dispute_closed(db_session, dispute(status="lost")) == "lost_recorded"
+        assert db_session.query(StripeDispute).one().reversal_recorded is True
+
+    def test_a_dispute_still_in_progress_is_not_closed(self, db_session, paid_invoice):
+        assert payment_service.record_dispute_closed(db_session, dispute(status="under_review")) == "still_open"
+
+    def test_a_refund_then_a_lost_dispute_cannot_take_back_more_than_was_received(self, db_session, paid_invoice):
+        payment_service.record_refund(db_session, charge(refunded=6000))
+        payment_service.record_dispute_opened(db_session, dispute(amount=10000))
+        payment_service.record_dispute_closed(db_session, dispute(status="lost", amount=10000))
+        assert db_session.query(StripePayment).one().reversed_amount == Decimal("100.00")        # 60 refunded + only the remaining 40
+
+    def test_a_dispute_on_an_unknown_payment_is_ignored(self, db_session, paid_invoice):
+        assert payment_service.record_dispute_opened(db_session, dispute(intent="pi_other")) == "unknown_payment"
+        assert db_session.query(StripeDispute).count() == 0
+
+
+def test_deleting_an_invoice_removes_its_stripe_records_too(db_session, paid_invoice):
+    from app.services import invoice_service
+    payment_service.record_dispute_opened(db_session, dispute())
+    invoice_service.delete_invoice(db_session, paid_invoice)
+    assert db_session.query(StripePayment).count() == 0 and db_session.query(StripeDispute).count() == 0

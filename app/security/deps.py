@@ -1,7 +1,8 @@
 """
-FastAPI dependencies for the web UI's auth gate and RBAC (Section 12).
-Not applied to the JSON API (app/api/*) - see the README's security
-section for why that's a documented limitation, not an oversight.
+FastAPI dependencies for the auth gate and RBAC (Section 12) - for the
+web UI (require_login redirects to the login page) and for the JSON API
+(require_api_user answers 401 JSON). Until the 2026-09-06 QA audit the
+JSON API had no gate at all; every route in app/api/* now requires a login.
 """
 
 from fastapi import Depends, HTTPException, Request
@@ -33,6 +34,19 @@ def require_login(request: Request, db: Session = Depends(get_db)) -> User:
     user = get_current_user(request, db)
     if user is None:
         raise NotAuthenticated(next_path=request.url.path)
+    return user
+
+
+def require_api_user(request: Request, db: Session = Depends(get_db)) -> User:
+    """The JSON API's login gate. Same session cookie as the web UI (sign
+    in at /web/login), but a failure is a JSON 401 - never the web UI's
+    redirect to an HTML login page, which an API client cannot use."""
+    user = get_current_user(request, db)
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Sign in at /web/login; the API uses the same session cookie.",
+        )
     return user
 
 

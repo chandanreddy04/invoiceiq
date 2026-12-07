@@ -33,16 +33,23 @@
     Subtotal: {{ invoice.subtotal }} {{ invoice.currency }}<br>
     {% if invoice.tax %}Tax: {{ invoice.tax }} {{ invoice.currency }}<br>{% endif %}
     {% if invoice.discount %}Discount: -{{ invoice.discount }} {{ invoice.currency }}<br>{% endif %}
-    <strong>Total due: {{ invoice.total }} {{ invoice.currency }}</strong>
+    <strong>Invoice total: {{ invoice.total }} {{ invoice.currency }}</strong>
+    {% if amount_paid or amount_credited %}<br>
+    {% if amount_paid %}Paid so far: -{{ amount_paid }} {{ invoice.currency }}<br>{% endif %}
+    {% if amount_credited %}Credited: -{{ amount_credited }} {{ invoice.currency }}<br>{% endif %}
+    <strong>Balance due: {{ balance_due }} {{ invoice.currency }}</strong>
+    {% endif %}
 </p>
 
 <a class="btn secondary" href="/pay/{{ invoice.public_token }}/pdf">📄 Download PDF</a>
 
 {% if invoice.payment_status.value == "paid" %}
 <p><strong>✅ This invoice has been paid. Thank you!</strong></p>
+{% elif balance_due <= 0 %}
+<p><strong>✅ Nothing is owed on this invoice.</strong></p>
 {% elif payments_enabled %}
 <form method="post" action="/pay/{{ invoice.public_token }}/checkout">
-    <button type="submit">💳 Pay {{ invoice.total }} {{ invoice.currency }} now</button>
+    <button type="submit">💳 Pay {{ balance_due }} {{ invoice.currency }} now</button>
 </form>
 {% else %}
 <p class="confidence" style="color:#666;">Online payment isn't set up for this business yet - please pay using whatever method they've asked for.</p>

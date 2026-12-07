@@ -37,6 +37,7 @@ from datetime import date
 from sqlalchemy.orm import Session
 
 from app.models.models import Invoice, InvoiceDirection, PaymentStatus
+from app.services import balance_service
 from app.services.llm_client import LLMUnavailableError, chat
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ def compute_priority(invoice: Invoice) -> tuple[float, bool]:
     else:
         score = max(0, 30 - abs(days_overdue))
 
-    score += min(_AMOUNT_NUDGE_CAP, float(invoice.total) / 1000)
+    score += min(_AMOUNT_NUDGE_CAP, float(balance_service.balance_due(invoice)) / 1000)   # what is still owed, not the original total
 
     needs_personal_follow_up = invoice.risk_score is not None and float(invoice.risk_score) >= ESCALATE_RISK_THRESHOLD
     return score, needs_personal_follow_up
@@ -68,7 +69,7 @@ def rank_outstanding_receivables(db: Session, org_id: int) -> tuple[list, list]:
     """Split out the same way payment_ap_agent.rank_unpaid_invoices() is,
     so a "regenerate live" streaming endpoint can re-narrate the exact
     same ranking without recomputing it."""
-    outstanding = (
+    candidates = (
         db.query(Invoice)
         .filter(
             Invoice.organization_id == org_id,
@@ -77,6 +78,9 @@ def rank_outstanding_receivables(db: Session, org_id: int) -> tuple[list, list]:
         )
         .all()
     )
+    # Only invoices that still owe something - a fully credited one has
+    # nothing left to chase - each carrying balance_due for display.
+    outstanding = balance_service.open_invoices(db, candidates)
 
     ranked, escalate = [], []
     for inv in outstanding:
@@ -97,8 +101,8 @@ def prioritize_collections(db: Session, org_id: int) -> dict:
 
 
 def _narration_prompt(ranked: list, escalate: list) -> str:
-    summary_lines = [f"{inv.invoice_number} (${inv.total}, due {inv.due_date})" for _, inv in ranked[:5]]
-    escalate_lines = [f"{inv.invoice_number} (${inv.total}, risk {float(inv.risk_score):.0%})" for _, inv in escalate]
+    summary_lines = [f"{inv.invoice_number} (${inv.balance_due} still owed, due {inv.due_date})" for _, inv in ranked[:5]]
+    escalate_lines = [f"{inv.invoice_number} (${inv.balance_due} still owed, risk {float(inv.risk_score):.0%})" for _, inv in escalate]
     return (
         "Write one short paragraph recommending a collections follow-up order for a "
         f"small business owner. Chase these customers in this order (most urgent first): "
@@ -116,7 +120,7 @@ def _explain(ranked: list, escalate: list) -> str:
         return chat(messages=[{"role": "user", "content": _narration_prompt(ranked, escalate)}]).strip()
     except LLMUnavailableError as e:
         logger.warning("Collections explanation LLM call failed, using plain summary: %s", e)
-        lines = [f"Follow up on {inv.invoice_number} (${inv.total}, due {inv.due_date})." for _, inv in ranked]
+        lines = [f"Follow up on {inv.invoice_number} (${inv.balance_due} still owed, due {inv.due_date})." for _, inv in ranked]
         lines += [
             f"ESCALATE {inv.invoice_number} - flagged {float(inv.risk_score):.0%} risk, contact personally."
             for _, inv in escalate

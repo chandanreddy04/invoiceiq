@@ -23,6 +23,6 @@
         <input type="password" name="password" required>
         <button type="submit">Log in</button>
     </form>
-    <p class="hint">Demo credentials are printed by scripts/seed_demo_data.py.</p>
+    {% if show_demo_hint %}<p class="hint">Demo credentials are printed by scripts/seed_demo_data.py.</p>{% endif %}
 </body>
 </html>

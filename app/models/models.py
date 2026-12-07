@@ -13,9 +13,9 @@ UUIDs later is a column-type change, not a redesign.
 import enum
 
 from sqlalchemy import (
-    Column, Integer, String, Numeric, Date, DateTime, ForeignKey, Enum, Boolean
+    Column, Integer, String, Numeric, Date, DateTime, ForeignKey, Enum, Boolean, Text, LargeBinary
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, deferred
 
 from app.utils.time import utcnow_naive
 
@@ -451,6 +451,161 @@ class SuggestedAllocation(Base):
 
     bank_transaction = relationship("BankTransaction", back_populates="allocations")
     invoice = relationship("Invoice")
+
+
+class StoredDocument(Base):
+    """
+    The original file behind an uploaded invoice (PDF, scan or photo),
+    kept in the database so it survives a redeploy. The invoice points at it
+    through Invoice.source_pdf_filename (the generated name below; the field
+    keeps its old name rather than get a migration just to be renamed). A
+    new table rather than a column on invoices because create_all() builds
+    new tables for free. `content` is deferred: listing or checking
+    documents never drags every file's bytes into memory.
+    """
+    __tablename__ = "stored_documents"
+
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    filename = Column(String(64), nullable=False, unique=True)     # server-generated, see document_service
+    media_type = Column(String(100), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    content = deferred(Column(LargeBinary, nullable=False))
+    created_at = Column(DateTime, default=utcnow_naive)
+
+
+class OnAccountCredit(Base):
+    """
+    Money a customer (or, for a vendor, we) paid that is not yet attached to
+    any invoice: an overpayment's excess, or a deposit received before the
+    invoice existed. Holding it as its own record - rather than leaving it
+    unrecorded or forcing it onto an invoice that does not owe it - is what
+    lets the books stay honest about money we are holding for someone.
+
+    Exactly one of customer_id / vendor_id is set (money in from a customer,
+    or money out that a vendor now owes back). What is still AVAILABLE is
+    amount - sum(applications) - refunded_amount; see on_account_service.
+    Applying credit to an invoice writes an ordinary Payment row
+    (method="on_account_credit"), so every balance in the app keeps coming
+    from the one place balances come from.
+    """
+    __tablename__ = "on_account_credits"
+
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True)
+    vendor_id = Column(Integer, ForeignKey("vendors.id"), nullable=True)
+    amount = Column(Numeric(12, 2), nullable=False)
+    currency = Column(String(3), nullable=False)
+    refunded_amount = Column(Numeric(12, 2), nullable=False, default=0)
+    source_bank_transaction_id = Column(Integer, ForeignKey("bank_transactions.id"), nullable=True, unique=True)
+    note = Column(String(500), nullable=True)
+    created_by = Column(String(255), nullable=False)
+    created_at = Column(DateTime, default=utcnow_naive)
+
+    customer = relationship("Customer")
+    vendor = relationship("Vendor")
+    applications = relationship("CreditApplication", back_populates="credit")
+
+
+class CreditApplication(Base):
+    """One use of an on-account credit: how much of it went onto which invoice (through which Payment)."""
+    __tablename__ = "credit_applications"
+
+    id = Column(Integer, primary_key=True)
+    credit_id = Column(Integer, ForeignKey("on_account_credits.id"), nullable=False)
+    invoice_id = Column(Integer, ForeignKey("invoices.id"), nullable=False)
+    payment_id = Column(Integer, ForeignKey("payments.id"), nullable=False)
+    amount = Column(Numeric(12, 2), nullable=False)
+    applied_by = Column(String(255), nullable=False)
+    applied_at = Column(DateTime, default=utcnow_naive)
+
+    credit = relationship("OnAccountCredit", back_populates="applications")
+
+
+class StripePayment(Base):
+    """
+    One row per Stripe Checkout session already turned into a Payment.
+    Stripe retries webhooks (and can deliver an event twice), so "mark it
+    paid" must be safe to repeat: the unique session_id is what makes a
+    second delivery of the same session a no-op instead of a second
+    Payment. A separate table rather than a column on payments, because
+    this app creates tables with create_all() and has no migrations - a
+    new column on an existing table would never reach a deployed database.
+    """
+    __tablename__ = "stripe_payments"
+
+    id = Column(Integer, primary_key=True)
+    session_id = Column(String(255), nullable=False, unique=True)
+    invoice_id = Column(Integer, ForeignKey("invoices.id"), nullable=False)
+    payment_id = Column(Integer, ForeignKey("payments.id"), nullable=False)
+    amount = Column(Numeric(12, 2), nullable=False)
+    # Stripe's id for the charge's payment: how a LATER refund or dispute event finds this payment.
+    payment_intent_id = Column(String(255), nullable=True, index=True)
+    # Money taken back since: refunds plus lost disputes (cumulative). Makes a re-delivered event a no-op.
+    reversed_amount = Column(Numeric(12, 2), nullable=True, default=0)
+    created_at = Column(DateTime, default=utcnow_naive)
+
+
+class StripeDispute(Base):
+    """
+    A card dispute (chargeback) on a payment we recorded. While it is open the
+    money is at risk and someone has to answer it in Stripe before a deadline,
+    so it is shown on the owner's Dashboard. The ledger changes only when it is
+    FINAL: a lost dispute reverses the payment; a won one changes nothing.
+    """
+    __tablename__ = "stripe_disputes"
+
+    id = Column(Integer, primary_key=True)
+    dispute_id = Column(String(255), nullable=False, unique=True)
+    invoice_id = Column(Integer, ForeignKey("invoices.id"), nullable=False)
+    amount = Column(Numeric(12, 2), nullable=False)
+    currency = Column(String(3), nullable=False)
+    reason = Column(String(100), nullable=True)
+    status = Column(String(40), nullable=False)          # Stripe's: needs_response, under_review, won, lost, ...
+    evidence_due_by = Column(DateTime, nullable=True)
+    reversal_recorded = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, default=utcnow_naive)
+    closed_at = Column(DateTime, nullable=True)
+
+
+class ResolverCase(Base):
+    """
+    The Reconciliation Resolver's latest answer for one bank transaction:
+    what it thinks the money is, the evidence, and the readings it ruled
+    out. One row per transaction, rewritten on every scan (so it always
+    reflects the CURRENT ledger); decision records what a person did with
+    it. Nothing here moves money - accepting a proposal goes through
+    resolver_case_service.accept_case(), which re-derives the answer and
+    hands it to cash_application_agent.apply_allocation() (its own
+    apply-time check included).
+    """
+    __tablename__ = "resolver_cases"
+
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    bank_transaction_id = Column(Integer, ForeignKey("bank_transactions.id"), nullable=False, unique=True)
+    status = Column(String(20), nullable=False)          # "proposal" | "needs_review"
+    hypothesis = Column(String(30), nullable=False)
+    score = Column(Numeric(4, 2), nullable=False, default=0)
+    reason = Column(Text, nullable=False)
+    allocations_json = Column(Text, nullable=False, default="[]")    # [{invoice_id, invoice_number, amount}]
+    evidence_json = Column(Text, nullable=False, default="[]")       # [str]
+    alternatives_json = Column(Text, nullable=False, default="[]")   # [{hypothesis, summary, score}]
+    source = Column(String(20), nullable=False, default="scripted")  # "scripted" | "model"
+    # Set only when the best reading is a short payment small enough, and well
+    # enough identified, that an owner may write the gap off (see
+    # resolver_case_service.writeoff_offer). The amount that would be credited.
+    writeoff_gap = Column(Numeric(12, 2), nullable=True)
+    # Set when the money (or its excess over the invoice) can be kept on account - the amount that would be.
+    onaccount_amount = Column(Numeric(12, 2), nullable=True)
+    decision = Column(String(20), nullable=True)                     # "accepted" | "written_off" | None
+    decided_by = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=utcnow_naive)
+    updated_at = Column(DateTime, default=utcnow_naive, onupdate=utcnow_naive)
+
+    bank_transaction = relationship("BankTransaction")
 
 
 class CreditNote(Base):

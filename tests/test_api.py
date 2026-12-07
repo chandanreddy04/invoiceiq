@@ -19,6 +19,25 @@ from app.security.auth import hash_password
 OWNER_EMAIL, OWNER_PASSWORD = "owner@test.example", "owner-pass-123"
 BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD = "bookkeeper@test.example", "bookkeeper-pass-123"
 
+_API_PREFIXES = ("/invoices", "/customers", "/vendors")
+
+
+class ApiTestClient(TestClient):
+    """The JSON API requires a login (same session cookie as the web UI).
+    Most of this file exercises what the API DOES, not that it is gated,
+    so by default a call to an API path with no session yet signs in as the
+    owner first - exactly what a real client has to do. A test that is about
+    the gate itself sets client.auto_login = False, and a test that signs
+    in as someone else (a bookkeeper) keeps that session."""
+
+    auto_login = True
+
+    def request(self, method, url, *args, **kwargs):
+        path = str(url).split("?")[0]
+        if self.auto_login and path.startswith(_API_PREFIXES) and "session" not in self.cookies:
+            super().request("POST", "/web/login", data={"email": OWNER_EMAIL, "password": OWNER_PASSWORD, "next": "/web/dashboard"}, follow_redirects=False)
+        return super().request(method, url, *args, **kwargs)
+
 
 @pytest.fixture
 def client(monkeypatch):
@@ -60,7 +79,7 @@ def client(monkeypatch):
     import ollama
     monkeypatch.setattr(ollama, "chat", _fake_chat)
 
-    with TestClient(app) as c:
+    with ApiTestClient(app) as c:
         c.session_factory = TestSessionLocal  # lets tests inspect DB state the API doesn't return directly
         yield c
 
@@ -503,17 +522,17 @@ def test_source_pdf_is_served_when_linked_and_present(client):
 
     _login(client, OWNER_EMAIL, OWNER_PASSWORD)
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    fake_pdf = UPLOAD_DIR / "test-source.pdf"
+    fake_pdf = UPLOAD_DIR / ("a" * 32 + ".pdf")
     fake_pdf.write_bytes(b"%PDF-1.4 fake content for testing")
     try:
         resp = client.post("/invoices", json={
             "direction": "incoming", "invoice_number": "PDF-LINK-1", "vendor_id": 1,
             "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
             "items": [{"description": "X", "quantity": 1, "unit_price": 5}],
-            "source_pdf_filename": "test-source.pdf",
+            "source_pdf_filename": "a" * 32 + ".pdf",
         })
         invoice_id = resp.json()["id"]
-        assert resp.json()["source_pdf_filename"] == "test-source.pdf"
+        assert resp.json()["source_pdf_filename"] == "a" * 32 + ".pdf"
 
         pdf_resp = client.get(f"/web/invoices/{invoice_id}/source-pdf")
         assert pdf_resp.status_code == 200
@@ -548,13 +567,13 @@ def test_source_pdf_returns_clear_404_when_linked_but_file_missing_from_disk(cli
         "direction": "incoming", "invoice_number": "MISSING-PDF-1", "vendor_id": 1,
         "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
         "items": [{"description": "X", "quantity": 1, "unit_price": 5}],
-        "source_pdf_filename": "never-actually-saved.pdf",
+        "source_pdf_filename": "b" * 32 + ".pdf",
     })
     invoice_id = resp.json()["id"]
 
     pdf_resp = client.get(f"/web/invoices/{invoice_id}/source-pdf")
     assert pdf_resp.status_code == 404
-    assert "no longer on disk" in pdf_resp.json()["detail"]
+    assert "no longer stored" in pdf_resp.json()["detail"]
 
 
 def test_view_nonexistent_invoice_returns_404_not_500(client):
@@ -689,18 +708,146 @@ def test_payment_narration_stream_returns_sse_chunks(client):
     assert "event: done" in stream_resp.text
 
 
-def test_json_api_is_not_gated_by_login(client):
-    """Documented limitation (see README): the JSON API has no auth of
-    its own, unlike the web UI. Asserted explicitly (not just implied
-    by other tests never calling _login()) so that if auth is added to
-    the API later, this test fails loudly and has to be updated
-    on purpose, rather than nobody noticing the behavior changed."""
-    resp = client.post("/invoices", json={
-        "direction": "incoming", "invoice_number": "NO-AUTH-1", "vendor_id": 1,
-        "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
-        "items": [{"description": "X", "quantity": 1, "unit_price": 5}],
-    })
-    assert resp.status_code == 201  # succeeds with zero authentication
+_NEW_INVOICE = {
+    "direction": "incoming", "invoice_number": "AUTH-1", "vendor_id": 1,
+    "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+    "items": [{"description": "X", "quantity": 1, "unit_price": 5}],
+}
+
+
+@pytest.mark.parametrize("method,path,body", [
+    ("get", "/invoices", None), ("get", "/invoices/1", None), ("post", "/invoices", _NEW_INVOICE),
+    ("put", "/invoices/1", {"payment_status": "paid"}), ("delete", "/invoices/1", None),
+    ("get", "/customers", None), ("get", "/customers/1", None), ("post", "/customers", {"name": "X", "email": "x@x.example"}),
+    ("get", "/vendors", None), ("get", "/vendors/1", None), ("post", "/vendors", {"name": "X", "email": "x@x.example"}),
+])
+def test_every_json_api_route_requires_a_login(client, method, path, body):
+    """The QA audit's #1 finding: anonymous requests could list every invoice (public pay tokens
+    included) and change payment_status. Now each is a JSON 401 - not a redirect, and no change."""
+    client.auto_login = False
+    resp = getattr(client, method)(path, **({"json": body} if body is not None else {}), follow_redirects=False)
+    assert resp.status_code == 401
+    assert resp.headers["content-type"].startswith("application/json")
+    assert "Authentication required" in resp.json()["detail"]
+
+
+def test_an_anonymous_api_call_changes_nothing(client):
+    from app.models.models import Invoice
+    client.auto_login = False
+    client.post("/invoices", json=_NEW_INVOICE)
+    client.put("/invoices/1", json={"payment_status": "paid"})
+    db = client.session_factory()
+    assert db.query(Invoice).count() == 0
+    db.close()
+
+
+def test_a_forged_or_expired_session_is_rejected_by_the_api(client):
+    client.auto_login = False
+    client.cookies.set("session", "not-a-real-token")
+    assert client.get("/invoices").status_code == 401
+
+
+def test_a_logged_in_user_can_use_the_api(client):
+    client.auto_login = False
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert client.post("/invoices", json=_NEW_INVOICE).status_code == 201
+    assert len(client.get("/invoices").json()) == 1
+
+
+def test_api_writes_are_audited_with_who_did_them(client):
+    from app.models.models import AuditLog
+    client.auto_login = False
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    invoice_id = client.post("/invoices", json=_NEW_INVOICE).json()["id"]
+    client.put(f"/invoices/{invoice_id}", json={"payment_status": "paid"})
+    client.delete(f"/invoices/{invoice_id}")
+    db = client.session_factory()
+    rows = db.query(AuditLog).filter(AuditLog.entity_type == "invoice", AuditLog.entity_id == invoice_id).order_by(AuditLog.id).all()
+    db.close()
+    assert [(r.action, r.performed_by) for r in rows] == [
+        ("create", BOOKKEEPER_EMAIL), ("update", BOOKKEEPER_EMAIL), ("delete", BOOKKEEPER_EMAIL),
+    ]
+    assert all('"via": "api"' in r.details_json for r in rows)
+
+
+def test_a_bookkeeper_cannot_change_review_status_through_the_api(client):
+    """The web UI reserves status override for the owner; the API must not be a way around it."""
+    client.auto_login = False
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    invoice_id = client.post("/invoices", json=_NEW_INVOICE).json()["id"]
+    before = client.get(f"/invoices/{invoice_id}").json()["invoice_status"]
+    target = "approved" if before != "approved" else "rejected"
+
+    resp = client.put(f"/invoices/{invoice_id}", json={"invoice_status": target})
+
+    assert resp.status_code == 403
+    assert client.get(f"/invoices/{invoice_id}").json()["invoice_status"] == before
+    # ...but an ordinary edit is still fine, and re-sending the CURRENT status is not a change
+    assert client.put(f"/invoices/{invoice_id}", json={"payment_status": "paid"}).status_code == 200
+    assert client.put(f"/invoices/{invoice_id}", json={"invoice_status": before}).status_code == 200
+
+
+def test_an_owner_can_change_review_status_through_the_api_and_it_is_audited(client):
+    from app.models.models import AuditLog
+    client.auto_login = False
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    invoice_id = client.post("/invoices", json=_NEW_INVOICE).json()["id"]
+    before = client.get(f"/invoices/{invoice_id}").json()["invoice_status"]
+    target = "approved" if before != "approved" else "rejected"
+
+    assert client.put(f"/invoices/{invoice_id}", json={"invoice_status": target}).status_code == 200
+
+    db = client.session_factory()
+    row = db.query(AuditLog).filter(AuditLog.action == "status_override", AuditLog.entity_id == invoice_id).one()
+    db.close()
+    assert f'"to": "{target}"' in row.details_json
+
+
+def test_the_api_does_not_reveal_other_organizations_records(client):
+    """Same 404 for 'missing' and 'someone else's' so ids cannot be probed."""
+    from app.models.models import Customer, Invoice, Organization, Vendor
+    from datetime import date
+    from decimal import Decimal
+    db = client.session_factory()
+    db.add(Organization(id=2, name="Other Org"))
+    db.add(Vendor(id=50, organization_id=2, name="Theirs", email="t@x.example"))
+    db.add(Customer(id=50, organization_id=2, name="Theirs", email="t@x.example"))
+    db.add(Invoice(
+        id=500, organization_id=2, direction="incoming", invoice_number="THEIRS-1", vendor_id=50,
+        invoice_date=date(2026, 1, 1), due_date=date(2026, 1, 31), subtotal=Decimal("5"), tax=Decimal("0"),
+        discount=Decimal("0"), total=Decimal("5"), currency="USD",
+    ))
+    db.commit()
+    db.close()
+
+    assert client.get("/invoices/500").status_code == 404
+    assert client.put("/invoices/500", json={"payment_status": "paid"}).status_code == 404
+    assert client.delete("/invoices/500").status_code == 404
+    assert client.get("/customers/50").status_code == 404
+    assert client.get("/vendors/50").status_code == 404
+    assert "THEIRS-1" not in client.get("/invoices").text
+    assert all(c["id"] != 50 for c in client.get("/customers").json())
+    db = client.session_factory()
+    assert db.get(Invoice, 500) is not None          # the delete did nothing
+    db.close()
+
+
+def test_creating_a_customer_or_vendor_through_the_api_is_audited(client):
+    from app.models.models import AuditLog
+    c = client.post("/customers", json={"name": "API Cust", "email": "c@x.example"}).json()
+    v = client.post("/vendors", json={"name": "API Vend", "email": "v@x.example"}).json()
+    db = client.session_factory()
+    actions = {(r.entity_type, r.entity_id, r.action, r.performed_by) for r in db.query(AuditLog).all()}
+    db.close()
+    assert ("customer", c["id"], "create", OWNER_EMAIL) in actions
+    assert ("vendor", v["id"], "create", OWNER_EMAIL) in actions
+
+
+def test_the_public_pay_page_and_webhook_still_need_no_login(client):
+    """Only the JSON API was gated. The customer-facing pay page and Stripe's webhook are public by design."""
+    client.auto_login = False
+    assert client.get("/pay/no-such-token").status_code == 404           # reachable (and not a 401)
+    assert client.post("/stripe/webhook", content=b"{}").status_code == 400   # rejected for its signature, not for a login
 
 
 def _seed_customer(client) -> int:
@@ -993,18 +1140,22 @@ def test_stripe_webhook_marks_invoice_paid_on_valid_signed_event(client, monkeyp
 
     payload = json.dumps({
         "id": "evt_1", "type": "checkout.session.completed",
-        "data": {"object": {"id": "cs_1", "metadata": {"invoice_id": str(invoice_id)}}},
+        "data": {"object": {
+            "id": "cs_1", "payment_status": "paid", "amount_total": 50000, "currency": "usd",
+            "metadata": {"invoice_id": str(invoice_id)},
+        }},
     })
     sig = stripe_sdk.WebhookSignature.generate_signature_header(payload, "whsec_test_secret")
 
     resp = client.post("/stripe/webhook", content=payload, headers={"stripe-signature": sig})
     assert resp.status_code == 200
 
-    from app.models.models import Invoice
+    from app.models.models import Invoice, Payment
     db = client.session_factory()
     try:
         inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
         assert inv.payment_status.value == "paid"
+        assert [(p.amount, p.method) for p in db.query(Payment).filter(Payment.invoice_id == invoice_id)] == [(500, "stripe")]
     finally:
         db.close()
 
@@ -1237,7 +1388,7 @@ def test_upload_confirm_errors_clearly_with_no_vendor_and_no_extracted_name(clie
     vendor-less invoice, unlike plain manual entry with no PDF at all."""
     _login(client, OWNER_EMAIL, OWNER_PASSWORD)
     resp = client.post("/web/invoices/new", data={
-        "direction": "incoming", "vendor_id": "", "source_pdf_filename": "somefile.pdf",
+        "direction": "incoming", "vendor_id": "", "source_pdf_filename": "c" * 32 + ".pdf",
         "invoice_number": "AUTO-VENDOR-3", "invoice_date": "2026-01-01", "due_date": "2026-01-31",
         "currency": "USD", "tax": "0", "discount": "0",
         "item_description_0": "Widget", "item_quantity_0": "1", "item_unit_price_0": "10",
@@ -1479,3 +1630,802 @@ def test_reconciliation_unmatched_transaction_can_be_ignored(client):
     db = client.session_factory()
     assert db.get(BankTransaction, txn_id).status == "ignored"
     db.close()
+
+
+def test_reconciliation_upload_reading_currency_and_ignoring_a_repeat_upload(client):
+    """Route-level proof of the two import fixes: a currency column is
+    honoured, and uploading the same statement twice does not create every
+    row a second time (the unit rules live in test_bank_import_service.py)."""
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    csv_content = "date,description,amount,currency\n2026-03-01,Repeat-upload check,-77.00,EUR\n"
+
+    for _ in range(2):
+        resp = client.post(
+            "/web/reconciliation/upload",
+            files={"file": ("bank.csv", csv_content, "text/csv")},
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+
+    from app.models.models import BankTransaction
+    db = client.session_factory()
+    matching = db.query(BankTransaction).filter(BankTransaction.description == "Repeat-upload check").all()
+    db.close()
+    assert len(matching) == 1
+    assert matching[0].currency == "EUR"
+
+
+# --- Reconciliation resolver panel ------------------------------------------
+
+def _seed_bundle(client):
+    """Org #1: one customer with three open invoices and a 350 receipt that
+    is exactly two of them, with a memo citing both."""
+    from app.models.models import BankTransaction, Organization
+    from scripts.resolver_scenarios import Ledger
+    db = client.session_factory()
+    ledger = Ledger(db, org=db.get(Organization, 1))
+    acme = ledger.customer("Acme Corporation")
+    ledger.invoice("INV-4001", acme, "100.00")
+    ledger.invoice("INV-4002", acme, "250.00")
+    ledger.invoice("INV-4003", acme, "75.00")
+    txn = ledger.bank("350.00", "ACME CORPORATION INV-4001 INV-4002")
+    txn_id = txn.id
+    db.close()
+    return txn_id
+
+
+def test_reconciliation_page_shows_the_resolvers_proposal_and_evidence(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    txn_id = _seed_bundle(client)
+
+    html = client.get("/web/reconciliation").text
+
+    assert "Resolver: proposal" in html
+    assert "INV-4001" in html and "INV-4002" in html
+    assert f"/web/reconciliation/{txn_id}/accept-resolution" in html
+    assert "Why (" in html
+
+
+def test_owner_accepting_a_resolver_proposal_records_payments_and_an_audit_entry(client):
+    from app.models.models import AuditLog, Payment
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    txn_id = _seed_bundle(client)
+    client.get("/web/reconciliation")           # the page load is what scans
+
+    resp = client.post(f"/web/reconciliation/{txn_id}/accept-resolution", follow_redirects=False)
+
+    assert resp.status_code == 303 and resp.headers["location"].endswith("msg=accepted")
+    db = client.session_factory()
+    assert sorted(p.amount for p in db.query(Payment).all()) == [100, 250]
+    assert db.query(AuditLog).filter(AuditLog.action == "accept_resolution", AuditLog.entity_id == txn_id).count() == 1
+    db.close()
+    assert "Applied." in client.get(resp.headers["location"]).text
+
+
+def test_a_bookkeeper_cannot_accept_above_the_owner_limit(client, monkeypatch):
+    from app.core import config
+    from app.models.models import AuditLog, Payment
+    from decimal import Decimal
+    monkeypatch.setattr(config, "RESOLVER_OWNER_APPROVAL_ABOVE", Decimal("100.00"))
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    txn_id = _seed_bundle(client)
+
+    page = client.get("/web/reconciliation").text
+    assert "only the account owner can accept this" in page
+    assert f"/web/reconciliation/{txn_id}/accept-resolution" not in page         # no button to click
+
+    resp = client.post(f"/web/reconciliation/{txn_id}/accept-resolution", follow_redirects=False)   # forged click
+    assert resp.headers["location"].endswith("msg=needs_owner")
+    db = client.session_factory()
+    assert db.query(Payment).count() == 0
+    assert db.query(AuditLog).filter(AuditLog.action == "accept_resolution_refused_needs_owner").count() == 1
+    db.close()
+    assert "above the owner-approval limit" in client.get(resp.headers["location"]).text
+
+
+def test_the_notice_comes_from_a_fixed_code_never_from_the_url(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    html = client.get("/web/reconciliation?msg=<script>alert(1)</script>").text
+    assert "<script>alert(1)</script>" not in html
+
+
+def test_accepting_a_resolution_requires_login(client):
+    resp = client.post("/web/reconciliation/1/accept-resolution", follow_redirects=False)
+    assert resp.status_code in (302, 303, 307) and "login" in resp.headers["location"]
+
+
+
+# --- Money surfaces use the balance still owed (not the original total) ------
+
+def _pay_down(client, invoice_id, paid=None, credited=None):
+    from datetime import date
+    from decimal import Decimal
+    from app.models.models import CreditNote, Payment
+    db = client.session_factory()
+    if paid:
+        db.add(Payment(invoice_id=invoice_id, amount=Decimal(paid), paid_date=date(2026, 2, 1), method="bank_transfer", status="completed"))
+    if credited:
+        db.add(CreditNote(organization_id=1, invoice_id=invoice_id, credit_note_number="CN-T", reason="t",
+                          amount=Decimal(credited), currency="USD", created_by="t@example.com"))
+    db.commit()
+    db.close()
+
+
+def _signed(client_payload: dict, secret="whsec_test_secret") -> tuple[str, dict]:
+    import json
+    import stripe as stripe_sdk
+    payload = json.dumps(client_payload)
+    return payload, {"stripe-signature": stripe_sdk.WebhookSignature.generate_signature_header(payload, secret)}
+
+
+def _session_event(invoice_id, session_id="cs_x", amount_total=50000, payment_status="paid", currency="usd", event_type="checkout.session.completed", extra_meta=None):
+    return {
+        "id": "evt_" + session_id, "type": event_type,
+        "data": {"object": {
+            "id": session_id, "payment_status": payment_status, "amount_total": amount_total, "currency": currency,
+            "metadata": {"invoice_id": str(invoice_id), **(extra_meta or {})},
+        }},
+    }
+
+
+def test_public_pay_page_shows_the_balance_after_a_payment_and_a_credit(client):
+    invoice_id, token = _create_outgoing_invoice_get_token(client)
+    _pay_down(client, invoice_id, paid="300.00", credited="50.00")
+    html = client.get(f"/pay/{token}").text
+    assert "Balance due: 150.00 USD" in html
+    assert "Paid so far: -300.00" in html and "Credited: -50.00" in html
+
+
+def test_checkout_charges_the_remaining_balance_not_the_original_total(client, monkeypatch):
+    import stripe
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_SECRET_KEY", "sk_test_fake")
+    seen = {}
+
+    class FakeSession:
+        url = "https://checkout.stripe.com/fake"
+
+    def fake_create(**kwargs):
+        seen.update(kwargs)
+        return FakeSession()
+    monkeypatch.setattr(stripe.checkout.Session, "create", staticmethod(fake_create))
+
+    invoice_id, token = _create_outgoing_invoice_get_token(client)       # 500.00
+    _pay_down(client, invoice_id, paid="400.00")
+    resp = client.post(f"/pay/{token}/checkout", follow_redirects=False)
+
+    assert resp.status_code == 303
+    assert seen["line_items"][0]["price_data"]["unit_amount"] == 10000     # 100.00, not 50000
+    assert seen["metadata"]["amount_due"] == "100.00"
+
+
+def test_checkout_is_never_started_when_nothing_is_owed(client, monkeypatch):
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_SECRET_KEY", "sk_test_fake")
+    called = []
+    monkeypatch.setattr(payment_service, "create_checkout_session", lambda *a, **k: called.append(1) or "https://x")
+
+    invoice_id, token = _create_outgoing_invoice_get_token(client)
+    _pay_down(client, invoice_id, credited="500.00")                      # fully credited, label still unpaid
+    resp = client.post(f"/pay/{token}/checkout", follow_redirects=False)
+
+    assert resp.status_code == 303 and called == []
+    assert "Nothing is owed" in client.get(f"/pay/{token}").text
+
+
+def test_webhook_for_a_part_payment_leaves_the_invoice_partially_paid(client, monkeypatch):
+    from app.models.models import Invoice, Payment
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client)
+    payload, headers = _signed(_session_event(invoice_id, amount_total=20000))
+
+    assert client.post("/stripe/webhook", content=payload, headers=headers).status_code == 200
+
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "partially_paid"
+    assert [p.amount for p in db.query(Payment).filter(Payment.invoice_id == invoice_id)] == [200]
+    db.close()
+
+
+def test_webhook_ignores_a_session_that_is_not_paid_yet(client, monkeypatch):
+    """The audit's synthetic case: payment_status=unpaid used to mark the invoice paid."""
+    from app.models.models import Invoice, Payment
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client)
+    payload, headers = _signed(_session_event(invoice_id, payment_status="unpaid"))
+
+    assert client.post("/stripe/webhook", content=payload, headers=headers).status_code == 200
+
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "unpaid" and db.query(Payment).count() == 0
+    db.close()
+
+
+def test_webhook_one_cent_does_not_pay_the_invoice_in_full(client, monkeypatch):
+    from app.models.models import Invoice
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client)
+    payload, headers = _signed(_session_event(invoice_id, amount_total=1))
+
+    client.post("/stripe/webhook", content=payload, headers=headers)
+
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "partially_paid"
+    db.close()
+
+
+def test_a_redelivered_webhook_does_not_record_the_payment_twice(client, monkeypatch):
+    from app.models.models import Payment
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client)
+    payload, headers = _signed(_session_event(invoice_id, session_id="cs_same"))
+
+    for _ in range(3):
+        assert client.post("/stripe/webhook", content=payload, headers=headers).status_code == 200
+
+    db = client.session_factory()
+    assert db.query(Payment).count() == 1
+    db.close()
+
+
+def test_an_async_payment_succeeded_event_records_the_money(client, monkeypatch):
+    from app.models.models import Invoice
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client)
+
+    pending, h1 = _signed(_session_event(invoice_id, session_id="cs_ach", payment_status="unpaid"))
+    done, h2 = _signed(_session_event(invoice_id, session_id="cs_ach", event_type="checkout.session.async_payment_succeeded"))
+    client.post("/stripe/webhook", content=pending, headers=h1)
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "unpaid"
+    db.close()
+    client.post("/stripe/webhook", content=done, headers=h2)
+
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "paid"
+    db.close()
+
+
+# --- Editing an invoice re-assesses it (and refuses edits that break the ledger) ----
+
+def _incoming(client, number, price):
+    return client.post("/invoices", json={
+        "direction": "incoming", "invoice_number": number, "vendor_id": 1,
+        "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+        "items": [{"description": "Flour", "quantity": 1, "unit_price": price}],
+    }).json()
+
+
+def test_editing_the_amount_through_the_api_reassesses_the_invoice(client):
+    for n, price in (("H-1", 100), ("H-2", 105), ("H-3", 98)):
+        _incoming(client, n, price)
+    target = _incoming(client, "EDIT-ME", 100)
+    assert target["invoice_status"] == "validated"
+
+    resp = client.put(f"/invoices/{target['id']}", json={"items": [{"description": "Flour", "quantity": 1, "unit_price": 100000}]})
+
+    assert resp.status_code == 200
+    body = client.get(f"/invoices/{target['id']}").json()
+    assert float(body["risk_score"]) >= 0.7 and body["invoice_status"] == "pending_review"
+
+
+def test_the_api_refuses_an_edit_to_a_duplicate_invoice_number(client):
+    _incoming(client, "FIRST", 10)
+    second = _incoming(client, "SECOND", 10)
+    resp = client.put(f"/invoices/{second['id']}", json={"invoice_number": "FIRST"})
+    assert resp.status_code == 422 and "already exists" in resp.json()["detail"]
+    assert client.get(f"/invoices/{second['id']}").json()["invoice_number"] == "SECOND"
+
+
+def test_the_api_refuses_to_cut_a_total_below_what_is_paid(client):
+    from datetime import date
+    from decimal import Decimal
+    from app.models.models import Payment
+    inv = _incoming(client, "PAID-80", 100)
+    db = client.session_factory()
+    db.add(Payment(invoice_id=inv["id"], amount=Decimal("80.00"), paid_date=date(2026, 2, 1), method="bank_transfer", status="completed"))
+    db.commit()
+    db.close()
+
+    resp = client.put(f"/invoices/{inv['id']}", json={"items": [{"description": "Flour", "quantity": 1, "unit_price": 50}]})
+
+    assert resp.status_code == 422 and "credit note" in resp.json()["detail"]
+    assert float(client.get(f"/invoices/{inv['id']}").json()["total"]) == 100.0
+
+
+def test_the_web_edit_form_shows_the_error_and_keeps_the_invoice_for_a_duplicate_number(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    _incoming(client, "WEB-FIRST", 10)
+    second = _incoming(client, "WEB-SECOND", 10)
+    resp = client.post(f"/web/invoices/{second['id']}", data={
+        "invoice_number": "WEB-FIRST", "vendor_id": "1", "invoice_date": "2026-01-01", "due_date": "2026-01-31",
+        "tax": "0", "discount": "0", "currency": "USD", "payment_status": "unpaid",
+        "item_description_0": "Flour", "item_quantity_0": "1", "item_unit_price_0": "10",
+    }, follow_redirects=False)
+    assert resp.status_code == 422 and "already exists" in resp.text
+    assert client.get(f"/invoices/{second['id']}").json()["invoice_number"] == "WEB-SECOND"
+
+
+
+# --- The assistant page says when it did not answer the question ------------------
+
+def test_the_assistant_page_warns_when_the_ai_service_is_down(client, monkeypatch):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    import ollama
+
+    def down(*a, **k):
+        raise ConnectionError("down")
+    monkeypatch.setattr(ollama, "chat", down)
+
+    html = client.post("/web/assistant", data={"question": "Show paid outgoing invoices"}).text
+
+    assert "This is NOT an answer to your question" in html
+
+
+def test_the_assistant_page_shows_what_it_adjusted_and_how_it_read_the_question(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    # this file's stand-in model returns an empty reading for every question
+    html = client.post("/web/assistant", data={"question": "Show paid outgoing invoices"}).text
+    assert "I adjusted how I read your question" in html
+    assert "How I read it:" in html and "outgoing invoices" in html and "status: paid" in html
+
+
+def test_the_assistant_page_says_when_it_could_not_tell_what_was_meant(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    html = client.post("/web/assistant", data={"question": "Tell me something interesting"}).text
+    assert "tell what you meant" in html.replace("&#39;", "'") or "t tell what you meant" in html.replace("&#39;", "'")
+    assert "- #" not in html
+
+
+# --- Original documents: durable storage and the path-traversal fix ------------------
+
+def _upload_with_stubbed_extraction(client, monkeypatch, content=b"%PDF-1.4 uploaded through the route"):
+    """Runs the real upload route with the text extraction + model stubbed out."""
+    from app.services import extraction_service, llm_extraction_service
+    monkeypatch.setattr(extraction_service, "extract_text_from_pdf", lambda b: "Invoice INV-77 total 10.00 " * 20)
+    monkeypatch.setattr(extraction_service, "has_extractable_text", lambda t: True)
+
+    class Extracted:
+        vendor_name = "Upload Vendor"; vendor_address = None; vendor_tax_id = None; invoice_number = "UP-1"
+        invoice_date = "2026-01-01"; due_date = "2026-01-31"; currency = "USD"; tax = 0; discount = 0; line_items = []
+    monkeypatch.setattr(llm_extraction_service, "extract_invoice_with_llm", lambda text: Extracted())
+    return client.post("/web/invoices/new/upload", files={"file": ("inv.pdf", content, "application/pdf")})
+
+
+def test_an_uploaded_document_is_stored_in_the_database_and_served_back(client, monkeypatch):
+    import re
+    from app.models.models import StoredDocument
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+
+    resp = _upload_with_stubbed_extraction(client, monkeypatch)
+    assert resp.status_code == 200
+    name = re.search(r'name="source_pdf_filename" value="([0-9a-f]{32}\.pdf)"', resp.text).group(1)
+
+    db = client.session_factory()
+    assert db.query(StoredDocument).filter(StoredDocument.filename == name).one().content == b"%PDF-1.4 uploaded through the route"
+    db.close()
+
+    created = client.post("/invoices", json={
+        "direction": "incoming", "invoice_number": "FROM-UPLOAD", "vendor_id": 1,
+        "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+        "items": [{"description": "X", "quantity": 1, "unit_price": 5}], "source_pdf_filename": name,
+    }).json()
+
+    # ...and survives the server's disk being wiped: nothing under UPLOAD_DIR is involved
+    from app.core.config import UPLOAD_DIR
+    assert not (UPLOAD_DIR / name).exists()
+    got = client.get(f"/web/invoices/{created['id']}/source-pdf")
+    assert got.status_code == 200 and got.content == b"%PDF-1.4 uploaded through the route"
+    assert got.headers["content-type"] == "application/pdf"
+    assert "FROM-UPLOAD.pdf" in got.headers["content-disposition"]
+
+
+def test_a_client_cannot_point_an_invoice_at_an_arbitrary_server_file(client):
+    """The audit-adjacent hole: source_pdf_filename used to be joined onto the upload directory,
+    so '../something' downloaded any readable server file."""
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    for bad in ("../traversal_secret.txt", "..\\traversal_secret.txt", "/etc/passwd", "plain.pdf", "x" * 32 + ".exe"):
+        resp = client.post("/invoices", json={
+            "direction": "incoming", "invoice_number": "TRAV", "vendor_id": 1,
+            "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+            "items": [{"description": "X", "quantity": 1, "unit_price": 5}], "source_pdf_filename": bad,
+        })
+        assert resp.status_code == 422, bad
+
+
+def test_a_bad_filename_already_in_the_database_is_never_served(client):
+    """An invoice that got a traversal path before this fix must not leak it now."""
+    from pathlib import Path
+    from app.core.config import UPLOAD_DIR
+    from app.models.models import Invoice
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    secret = Path(UPLOAD_DIR).parent / "traversal_secret.txt"
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    secret.write_text("TOP SECRET SERVER FILE")
+    try:
+        created = client.post("/invoices", json={
+            "direction": "incoming", "invoice_number": "OLD-BAD", "vendor_id": 1,
+            "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+            "items": [{"description": "X", "quantity": 1, "unit_price": 5}],
+        }).json()
+        db = client.session_factory()
+        db.get(Invoice, created["id"]).source_pdf_filename = "../traversal_secret.txt"
+        db.commit()
+        db.close()
+
+        got = client.get(f"/web/invoices/{created['id']}/source-pdf")
+
+        assert got.status_code == 404 and b"TOP SECRET" not in got.content
+    finally:
+        secret.unlink(missing_ok=True)
+
+
+def test_deleting_an_invoice_through_the_api_removes_its_stored_document(client, monkeypatch):
+    import re
+    from app.models.models import StoredDocument
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    name = re.search(r'value="([0-9a-f]{32}\.pdf)"', _upload_with_stubbed_extraction(client, monkeypatch).text).group(1)
+    created = client.post("/invoices", json={
+        "direction": "incoming", "invoice_number": "DEL-DOC", "vendor_id": 1,
+        "invoice_date": "2026-01-01", "due_date": "2026-01-31", "tax": 0, "discount": 0, "currency": "USD",
+        "items": [{"description": "X", "quantity": 1, "unit_price": 5}], "source_pdf_filename": name,
+    }).json()
+    assert client.delete(f"/invoices/{created['id']}").status_code == 204
+    db = client.session_factory()
+    assert db.query(StoredDocument).count() == 0
+    db.close()
+
+
+# --- Writing off a short payment from the Reconciliation page ---------------------
+
+def _seed_short_payment(client):
+    from app.models.models import Organization
+    from scripts.resolver_scenarios import Ledger
+    db = client.session_factory()
+    ledger = Ledger(db, org=db.get(Organization, 1))
+    ledger.invoice("INV-10001", ledger.customer("Acme Corporation"), "1000.00")
+    txn_id = ledger.bank("985.00", "ACME CORPORATION INV-10001").id
+    db.close()
+    return txn_id
+
+
+def test_the_owner_sees_and_uses_the_write_off_button(client):
+    from app.models.models import AuditLog, CreditNote, Payment
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    txn_id = _seed_short_payment(client)
+
+    page = client.get("/web/reconciliation").text
+    assert "short payment" in page and f"/web/reconciliation/{txn_id}/write-off-gap" in page
+
+    resp = client.post(f"/web/reconciliation/{txn_id}/write-off-gap", follow_redirects=False)
+    assert resp.headers["location"].endswith("msg=written_off")
+    db = client.session_factory()
+    assert db.query(CreditNote).one().amount == 15 and db.query(Payment).one().amount == 985
+    assert db.query(AuditLog).filter(AuditLog.action == "write_off_gap", AuditLog.entity_id == txn_id).count() == 1
+    db.close()
+    assert "written off with a credit note" in client.get(resp.headers["location"]).text
+
+
+def test_a_bookkeeper_gets_no_button_and_a_forged_click_changes_nothing(client):
+    from app.models.models import AuditLog, CreditNote, Payment
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    txn_id = _seed_short_payment(client)
+
+    page = client.get("/web/reconciliation").text
+    assert "Only the account owner can write off" in page
+    assert f"/web/reconciliation/{txn_id}/write-off-gap" not in page
+
+    resp = client.post(f"/web/reconciliation/{txn_id}/write-off-gap", follow_redirects=False)
+    assert resp.headers["location"].endswith("msg=writeoff_needs_owner")
+    db = client.session_factory()
+    assert db.query(CreditNote).count() == 0 and db.query(Payment).count() == 0
+    assert db.query(AuditLog).filter(AuditLog.action == "write_off_gap_refused_needs_owner").count() == 1
+    db.close()
+
+
+def test_writing_off_requires_login(client):
+    resp = client.post("/web/reconciliation/1/write-off-gap", follow_redirects=False)
+    assert resp.status_code in (302, 303, 307) and "login" in resp.headers["location"]
+
+
+def test_the_page_warns_when_the_older_agents_suggestion_is_not_supported_by_the_resolver(client):
+    """Found by looking at the page: a 300 receipt that fits two 300 invoices exactly was offered, with a one-click
+    button, as a 'partial payment' of an unrelated 1000 invoice - right beside the Resolver saying it could not tell."""
+    from app.models.models import Organization
+    from scripts.resolver_scenarios import Ledger
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    db = client.session_factory()
+    ledger = Ledger(db, org=db.get(Organization, 1))
+    cedar = ledger.customer("Cedar Cafe")
+    ledger.invoice("INV-8001", cedar, "300.00")
+    ledger.invoice("INV-8002", cedar, "300.00")
+    ledger.invoice("INV-9000", ledger.customer("Birch Bistro"), "1000.00")
+    ledger.bank("300.00", "WIRE 9921")
+    db.close()
+
+    html = client.get("/web/reconciliation").text
+
+    assert "The Resolver does not support this suggestion" in html
+    assert "Apply it anyway?" in html                        # the apply button now asks first
+
+
+def test_the_page_does_not_warn_when_both_agree(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    _seed_bundle(client)
+    html = client.get("/web/reconciliation").text
+    assert "Resolver: proposal" in html and "does not support this suggestion" not in html
+
+
+# --- Database backup (owner-only) ------------------------------------------------
+
+def test_the_owner_downloads_a_backup_zip_and_it_is_audited(client):
+    import io, json, zipfile
+    from app.models.models import AuditLog
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    _seed_bundle(client)
+
+    resp = client.post("/web/backup/download")
+
+    assert resp.status_code == 200 and resp.headers["content-type"] == "application/zip"
+    assert resp.headers["content-disposition"].startswith('attachment; filename="invoiceiq-backup-')
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+        manifest = json.loads(zf.read("manifest.json"))
+    assert manifest["tables"]["invoices"] == 3 and manifest["tables"]["users"] == 2
+    db = client.session_factory()
+    assert db.query(AuditLog).filter(AuditLog.action == "backup_download", AuditLog.performed_by == OWNER_EMAIL).count() == 1
+    db.close()
+
+
+def test_a_bookkeeper_cannot_download_a_backup(client):
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    resp = client.post("/web/backup/download")
+    assert resp.status_code == 403 and resp.headers["content-type"].startswith("application/json")
+
+
+def test_downloading_a_backup_requires_login(client):
+    resp = client.post("/web/backup/download", follow_redirects=False)
+    assert resp.status_code in (302, 303, 307) and "login" in resp.headers["location"]
+
+
+def test_a_backup_is_not_available_as_a_get(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    assert client.get("/web/backup/download").status_code == 405
+
+
+def test_the_dashboard_nags_the_owner_about_backups_and_goes_quiet_after_one(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    assert "no backup has ever been downloaded" in client.get("/web/dashboard").text
+    client.post("/web/backup/download")
+    page = client.get("/web/dashboard").text
+    assert "no backup has ever been downloaded" not in page and "last downloaded" in page
+
+
+def test_the_dashboard_shows_a_bookkeeper_no_backup_controls(client):
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    page = client.get("/web/dashboard").text
+    assert "Download a backup" not in page and "no backup has ever" not in page
+
+
+# --- On-account credit (overpayments and deposits) --------------------------------
+
+def _seed_overpayment(client, memo="ACME CORPORATION INV-11001"):
+    from app.models.models import Organization
+    from scripts.resolver_scenarios import Ledger
+    db = client.session_factory()
+    ledger = Ledger(db, org=db.get(Organization, 1))
+    acme = ledger.customer("Acme Corporation")
+    ledger.invoice("INV-11001", acme, "400.00")
+    txn_id = ledger.bank("450.00", memo).id
+    ids = (acme.id, txn_id)
+    db.close()
+    return ids
+
+
+def test_an_overpayment_can_be_kept_on_account_from_the_reconciliation_page(client):
+    from app.models.models import AuditLog, OnAccountCredit, Payment
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    customer_id, txn_id = _seed_overpayment(client)
+
+    page = client.get("/web/reconciliation").text
+    assert "overpayment" in page and f"/web/reconciliation/{txn_id}/keep-on-account" in page
+
+    resp = client.post(f"/web/reconciliation/{txn_id}/keep-on-account", follow_redirects=False)
+    assert resp.headers["location"].endswith("msg=kept_on_account")
+    db = client.session_factory()
+    assert [p.amount for p in db.query(Payment)] == [400] and db.query(OnAccountCredit).one().amount == 50
+    assert db.query(AuditLog).filter(AuditLog.action == "keep_on_account", AuditLog.entity_id == txn_id).count() == 1
+    db.close()
+
+    party_page = client.get(f"/web/customers/{customer_id}").text
+    assert "On-account credit" in party_page and "50.00 USD" in party_page
+
+
+def test_the_credit_is_applied_from_the_invoice_page_and_misuse_is_refused(client):
+    from app.models.models import OnAccountCredit, Payment
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    customer_id, txn_id = _seed_overpayment(client)
+    client.get("/web/reconciliation")
+    client.post(f"/web/reconciliation/{txn_id}/keep-on-account")
+
+    db = client.session_factory()
+    from scripts.resolver_scenarios import Ledger
+    from app.models.models import Customer, Organization
+    ledger = Ledger(db, org=db.get(Organization, 1))
+    new_invoice = ledger.invoice("INV-NEXT", db.get(Customer, customer_id), "80.00")
+    credit_id, new_id = db.query(OnAccountCredit).one().id, new_invoice.id
+    db.close()
+
+    page = client.get(f"/web/invoices/{new_id}").text
+    assert "On-account credit" in page and "50.00 USD available" in page
+
+    too_much = client.post(f"/web/invoices/{new_id}/apply-credit", data={"credit_id": credit_id, "amount": "60.00"}, follow_redirects=False)
+    assert too_much.headers["location"].endswith("credit=invalid")
+    assert "Nothing was applied" in client.get(too_much.headers["location"]).text
+
+    ok = client.post(f"/web/invoices/{new_id}/apply-credit", data={"credit_id": credit_id, "amount": "50.00"}, follow_redirects=False)
+    assert ok.headers["location"].endswith("credit=applied")
+    assert "on-account credit was used" in client.get(ok.headers["location"]).text
+    db = client.session_factory()
+    assert sorted(p.method for p in db.query(Payment)) == ["bank_transfer", "on_account_credit"]
+    db.close()
+
+
+def test_only_the_owner_can_record_a_refund_of_credit(client):
+    from app.models.models import OnAccountCredit
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    customer_id, txn_id = _seed_overpayment(client)
+    client.get("/web/reconciliation")
+    client.post(f"/web/reconciliation/{txn_id}/keep-on-account")
+    db = client.session_factory()
+    credit_id = db.query(OnAccountCredit).one().id
+    db.close()
+
+    assert "Record refund" in client.get(f"/web/customers/{customer_id}").text
+    client.post(f"/web/credits/{credit_id}/refund", data={"amount": "20.00"})
+    db = client.session_factory()
+    assert db.query(OnAccountCredit).one().refunded_amount == 20
+    db.close()
+
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert "Record refund" not in client.get(f"/web/customers/{customer_id}").text
+    assert client.post(f"/web/credits/{credit_id}/refund", data={"amount": "5.00"}).status_code == 403
+    db = client.session_factory()
+    assert db.query(OnAccountCredit).one().refunded_amount == 20
+    db.close()
+
+
+# --- Stripe refunds and disputes arriving by webhook ------------------------------------
+
+def _paid_through_stripe(client, monkeypatch, invoice_number="REFUND-1"):
+    from app.services import payment_service
+    monkeypatch.setattr(payment_service, "STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    invoice_id, _ = _create_outgoing_invoice_get_token(client, invoice_number=invoice_number)
+    event = _session_event(invoice_id, session_id="cs_refund")
+    event["data"]["object"]["payment_intent"] = "pi_web"
+    payload, headers = _signed(event)
+    assert client.post("/stripe/webhook", content=payload, headers=headers).status_code == 200
+    return invoice_id
+
+
+def _post_event(client, event_type, obj):
+    payload, headers = _signed({"id": "evt_" + event_type, "type": event_type, "data": {"object": obj}})
+    return client.post("/stripe/webhook", content=payload, headers=headers)
+
+
+def test_a_refund_webhook_makes_the_invoice_owe_again_and_shows_on_its_page(client, monkeypatch):
+    from app.models.models import Invoice
+    invoice_id = _paid_through_stripe(client, monkeypatch)
+
+    assert _post_event(client, "charge.refunded", {"id": "ch_1", "payment_intent": "pi_web", "amount_refunded": 50000, "currency": "usd"}).status_code == 200
+
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "unpaid"
+    db.close()
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    page = client.get(f"/web/invoices/{invoice_id}").text
+    assert "-500.00 USD via stripe_refund" in page
+
+
+def test_the_same_refund_delivered_twice_is_recorded_once(client, monkeypatch):
+    from app.models.models import Payment
+    invoice_id = _paid_through_stripe(client, monkeypatch)
+    for _ in range(3):
+        _post_event(client, "charge.refunded", {"id": "ch_1", "payment_intent": "pi_web", "amount_refunded": 20000, "currency": "usd"})
+    db = client.session_factory()
+    assert [p.amount for p in db.query(Payment).filter(Payment.method == "stripe_refund")] == [-200]
+    db.close()
+
+
+def test_an_unsigned_refund_event_changes_nothing(client, monkeypatch):
+    import json
+    from app.models.models import Invoice
+    invoice_id = _paid_through_stripe(client, monkeypatch)
+    forged = json.dumps({"id": "evt_x", "type": "charge.refunded", "data": {"object": {"payment_intent": "pi_web", "amount_refunded": 50000, "currency": "usd"}}})
+    assert client.post("/stripe/webhook", content=forged, headers={"stripe-signature": "forged"}).status_code == 400
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "paid"
+    db.close()
+
+
+def test_an_open_dispute_is_flagged_to_the_owner_on_the_dashboard_until_it_closes(client, monkeypatch):
+    invoice_id = _paid_through_stripe(client, monkeypatch, invoice_number="DISPUTE-1")
+    dispute = {"id": "dp_web", "payment_intent": "pi_web", "amount": 50000, "currency": "usd", "status": "needs_response",
+               "reason": "product_not_received", "evidence_details": {"due_by": 1_900_000_000}}
+    _post_event(client, "charge.dispute.created", dispute)
+
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    page = client.get("/web/dashboard").text
+    assert "1 open card dispute" in page and "DISPUTE-1" in page and "product not received" in page and "respond by" in page
+
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert "open card dispute" not in client.get("/web/dashboard").text         # owner-only
+
+    _post_event(client, "charge.dispute.closed", {**dispute, "status": "lost"})
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    assert "open card dispute" not in client.get("/web/dashboard").text
+    from app.models.models import Invoice
+    db = client.session_factory()
+    assert db.get(Invoice, invoice_id).payment_status.value == "unpaid"          # the lost dispute reversed the payment
+    db.close()
+
+
+# --- Published demo passwords on a real deployment --------------------------------
+
+def _add_published_accounts(client):
+    from app.security import accounts
+    db = client.session_factory()
+    for email, role in ((accounts.OWNER_EMAIL, UserRole.owner), (accounts.BOOKKEEPER_EMAIL, UserRole.bookkeeper)):
+        db.add(User(organization_id=1, email=email, role=role, password_hash=hash_password(accounts.PUBLISHED_PASSWORDS[email])))
+    db.commit()
+    db.close()
+
+
+def test_production_warns_the_owner_while_a_published_password_is_in_use(client, monkeypatch):
+    from app.core import config
+    _add_published_accounts(client)
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    monkeypatch.setattr(config, "APP_ENV", "production")
+    page = client.get("/web/dashboard").text
+    assert "Anyone can sign in to this site" in page and "owner@maplestreet.example" in page
+
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert "Anyone can sign in" not in client.get("/web/dashboard").text         # the owner's to fix
+
+
+def test_a_local_development_run_does_not_nag_about_demo_passwords(client, monkeypatch):
+    from app.core import config
+    _add_published_accounts(client)
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    monkeypatch.setattr(config, "APP_ENV", "development")
+    assert "Anyone can sign in" not in client.get("/web/dashboard").text
+
+
+def test_after_the_override_the_old_published_password_no_longer_signs_in(client, monkeypatch):
+    from app.core import config
+    from app.security import accounts
+    _add_published_accounts(client)
+    published = accounts.PUBLISHED_PASSWORDS[accounts.OWNER_EMAIL]
+    assert _login(client, accounts.OWNER_EMAIL, published).status_code == 303
+    client.cookies.clear()
+
+    monkeypatch.setattr(config, "OWNER_PASSWORD", "a-long-new-owner-password")
+    db = client.session_factory()
+    accounts.apply_configured_passwords(db)
+    db.close()
+
+    assert _login(client, accounts.OWNER_EMAIL, published).status_code == 401
+    assert _login(client, accounts.OWNER_EMAIL, "a-long-new-owner-password").status_code == 303
+
+
+def test_the_demo_credentials_hint_is_hidden_in_production(client, monkeypatch):
+    from app.core import config
+    client.auto_login = False
+    monkeypatch.setattr(config, "APP_ENV", "development")
+    assert "Demo credentials" in client.get("/web/login").text
+    monkeypatch.setattr(config, "APP_ENV", "production")
+    assert "Demo credentials" not in client.get("/web/login").text
