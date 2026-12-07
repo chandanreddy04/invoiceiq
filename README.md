@@ -299,6 +299,7 @@ Real numbers from `python scripts/evaluate_agents.py`, run against the actual lo
 - Passwords: `hashlib.scrypt` (memory-hard, stdlib), never stored or compared in plain text
 - Sessions: HMAC-SHA256-signed cookies, tamper-evident (verified by test: a modified user_id or extended expiry fails signature verification)
 - RBAC: only the `owner` role can approve/reject agent-flagged actions
+- Owner-approval limit (`RESOLVER_OWNER_APPROVAL_ABOVE`, default 5000): above it only the owner can record a payment from a bank line, mark an invoice paid (invoice list, edit form or data API; an API key acts as a bookkeeper) or settle one with on-account credit. Not covered: automatic exact matches, and a bookkeeper can still lower an invoice's amount or issue a credit note, both audit-logged
 - No agent can execute a payment, change bank details, or send an external message without a human clicking approve
 - Prompt injection: extracted document text is only ever passed as *data* into a fixed prompt template constrained to a JSON schema — never as instructions
 - Tool misuse: agents can only call a fixed, named set of functions (`app/tools/`) — never raw SQL, never arbitrary code

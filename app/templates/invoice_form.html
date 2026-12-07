@@ -170,11 +170,13 @@ function streamRiskExplanation(invoiceId) {
     <div class="row">
         <div>
             <label>Payment status</label>
+            {% set paid_is_owners = invoice.payment_status.value != "paid" and needs_owner(invoice.total, current_user) %}
             <select name="payment_status">
                 {% for s in ["unpaid", "partially_paid", "paid", "overdue"] %}
-                <option value="{{ s }}" {% if invoice.payment_status.value == s %}selected{% endif %}>{{ s }}</option>
+                <option value="{{ s }}" {% if invoice.payment_status.value == s %}selected{% endif %}{% if s == "paid" and paid_is_owners %}disabled{% endif %}>{{ s }}</option>
                 {% endfor %}
             </select>
+            {% if paid_is_owners %}<p class="confidence">⚠️ Above {{ approval_limit() }}: only the account owner can mark this paid.</p>{% endif %}
             {% if invoice.payments %}
             <p class="confidence">
                 {% for p in invoice.payments %}

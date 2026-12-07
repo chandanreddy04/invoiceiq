@@ -17,7 +17,7 @@ from app.models.models import Invoice, InvoiceDirection, PaymentStatus, User, Us
 from app.schemas.invoice import InvoiceCreate, InvoiceRead, InvoiceUpdate
 from app.security.deps import require_api_user
 from app.services import audit_service, invoice_service
-from app.services.validation_service import InvoiceValidationError
+from app.services.validation_service import InvoiceValidationError, OwnerApprovalNeeded
 
 router = APIRouter(prefix="/invoices", tags=["invoices"])
 
@@ -68,7 +68,10 @@ def update_invoice(invoice_id: int, payload: InvoiceUpdate, db: Session = Depend
         raise HTTPException(status_code=403, detail="Only the account owner can change an invoice's review status.")
     fields = list(payload.model_dump(exclude_unset=True).keys())
     try:
-        updated = invoice_service.update_invoice(db, invoice, payload)
+        updated = invoice_service.update_invoice(db, invoice, payload, is_owner=user.role == UserRole.owner)
+    except OwnerApprovalNeeded as e:
+        audit_service.record(db, "invoice", invoice_id, "mark_paid_refused_needs_owner", user.email, {"via": "api"})
+        raise HTTPException(status_code=403, detail=str(e))
     except InvoiceValidationError as e:
         raise HTTPException(status_code=422, detail=str(e))
     audit_service.record(db, "invoice", invoice_id, "update", user.email, {"fields": fields, "via": "api"})

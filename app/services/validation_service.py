@@ -35,6 +35,10 @@ class InvoiceValidationError(Exception):
     """Raised when an invoice fails a deterministic validation rule."""
 
 
+class OwnerApprovalNeeded(InvoiceValidationError):
+    """The change is valid but only the account owner may make it."""
+
+
 def validate_invoice_input(items: list[InvoiceItemCreate], due_date, invoice_date) -> None:
     if not items:
         raise InvoiceValidationError("An invoice must have at least one line item.")
