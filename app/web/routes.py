@@ -1137,7 +1137,12 @@ def web_reconciliation(request: Request, msg: str = "", db: Session = Depends(ge
         .all()
     )
     resolver_cases = resolver_case_service.cases_for(db, [t.id for t in unmatched])
+    choices = {
+        t.id: reconciliation_agent.choosable_invoices(db, DEFAULT_ORG_ID, t)
+        for t in unmatched if t.match_confidence == "ambiguous"
+    }
     return templates.TemplateResponse("reconciliation.html", {
+        "choices": choices,
         "request": request, "result": result, "cash_app_result": cash_app_result,
         "resolver_result": resolver_result, "resolver_cases": resolver_cases,
         "allocation_disagrees": resolver_case_service.disagreeing_allocations(unmatched, resolver_cases),
@@ -1166,6 +1171,9 @@ _RESOLVER_NOTICES = {
     "writeoff_changed": ("", "Nothing was written off: the ledger changed since this was offered, so it was re-checked and is shown again below."),
     "writeoff_stale": ("", "Nothing was written off or applied: the invoice no longer owes what it did (it may have been paid, credited or rejected)."),
     "not_open": ("", "That transaction is no longer waiting for review."),
+    "chosen": ("success", "Applied. The payment was recorded against the invoice you chose."),
+    "choice_stale": ("", "Nothing was recorded: that invoice no longer owes this amount (it may have been paid, credited or held for review). The page now shows the current picture."),
+    "choice_needs_owner": ("", "Nothing was recorded: this amount is above the owner-approval limit. Ask the account owner to choose."),
 }
 
 
@@ -1200,7 +1208,7 @@ def web_reconciliation_explain(txn_id: int, db: Session = Depends(get_db), curre
     both, since Cash Application only ever runs on transactions
     Reconciliation left with no suggestion of its own."""
     txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
-    if txn is not None and txn.status == "unmatched" and not txn.explanation:
+    if txn is not None and txn.status == "unmatched" and not txn.explanation and txn.match_confidence != "ambiguous":
         if txn.allocations:
             txn.explanation = cash_application_agent.explain_allocation_with_llm(txn, txn.allocations)
         else:
@@ -1220,6 +1228,37 @@ def web_reconciliation_confirm(txn_id: int, db: Session = Depends(get_db), curre
             db.commit()
             _audit(db, "bank_transaction", txn_id, "confirm_match", current_user.email, {"invoice_id": invoice.id})
     return RedirectResponse("/web/reconciliation", status_code=303)
+
+
+@router.post("/reconciliation/{txn_id}/choose")
+def web_reconciliation_choose(
+    txn_id: int, invoice_id: int = Form(...), db: Session = Depends(get_db), current_user: User = Depends(require_login),
+):
+    """A person picks which of several equally-fitting invoices a transaction paid. The choice
+    is checked against the current ledger, and the owner-approval limit applies as it does to
+    resolver proposals."""
+    txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
+    if txn is None:
+        return RedirectResponse("/web/reconciliation", status_code=303)
+    invoice = None
+    if txn.status != "unmatched":
+        code = "not_open"
+    else:
+        invoice = next((i for i in reconciliation_agent.choosable_invoices(db, DEFAULT_ORG_ID, txn) if i.id == invoice_id), None)
+        if invoice is None:
+            code = "choice_stale"
+        elif abs(txn.amount) > config.RESOLVER_OWNER_APPROVAL_ABOVE and current_user.role != UserRole.owner:
+            code = "choice_needs_owner"
+        else:
+            reconciliation_agent.confirm_match(db, invoice, txn)
+            txn.match_confidence = "chosen"
+            db.commit()
+            code = "chosen"
+    _audit(
+        db, "bank_transaction", txn_id, "choose_invoice" if code == "chosen" else f"choose_invoice_refused_{code}",
+        current_user.email, {"invoice_id": invoice_id},
+    )
+    return RedirectResponse(f"/web/reconciliation?msg={code}", status_code=303)
 
 
 @router.post("/reconciliation/{txn_id}/apply-allocation")

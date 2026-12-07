@@ -2,7 +2,7 @@
 {% block title %}Reconciliation - InvoiceIQ{% endblock %}
 {% block content %}
 <h1>🏦 Reconciliation</h1>
-<p class="confidence">The Reconciliation Agent only auto-matches a transaction when exactly one invoice matches it unambiguously (same amount, same currency, and within {{ 45 }} days of the due date) - it creates the actual Payment record when it does. Anything less certain is left here for you to confirm or ignore; nothing is guessed.</p>
+<p class="confidence">The Reconciliation Agent only auto-matches a transaction when exactly one invoice matches it unambiguously (same amount, same currency, and within {{ 45 }} days of the due date) - it creates the actual Payment record when it does. Anything less certain is left here for you to confirm, choose or ignore; nothing is guessed.</p>
 
 {% if notice %}<div class="flash {{ notice[0] }}">{{ notice[1] }}</div>{% endif %}
 <div class="flash {{ 'success' if result.still_unmatched == 0 else '' }}">
@@ -43,6 +43,24 @@
             {% if txn.id in allocation_disagrees %}
             <div class="confidence" style="color:#8a5a00; margin-top:0.3rem;">⚠️ The Resolver does not support this suggestion - see its reading below before applying.</div>
             {% endif %}
+            {% elif txn.match_confidence == "ambiguous" and choices.get(txn.id) %}
+            <span class="confidence">{{ choices[txn.id]|length }} invoices each owe exactly this amount. Choose the one this payment is for:</span>
+            <ul style="margin:0.25rem 0 0 1.1rem; padding:0;">
+                {% for inv in choices[txn.id] %}
+                <li style="margin-bottom:0.3rem;">
+                    <a href="/web/invoices/{{ inv.id }}">{{ inv.invoice_number }}</a>
+                    - {{ inv.customer.name if inv.customer else (inv.vendor.name if inv.vendor else "no name") }}, due {{ inv.due_date }}
+                    {% if txn.amount|abs > owner_limit and not is_owner %}
+                    <span class="confidence">⚠️ above {{ owner_limit }}: owner only</span>
+                    {% else %}
+                    <form method="post" action="/web/reconciliation/{{ txn.id }}/choose" style="display:inline;">
+                        <input type="hidden" name="invoice_id" value="{{ inv.id }}">
+                        <button type="submit" style="font-size:0.8em; white-space:nowrap; margin-top:0.2rem;">✅ Apply to {{ inv.invoice_number }}</button>
+                    </form>
+                    {% endif %}
+                </li>
+                {% endfor %}
+            </ul>
             {% elif txn.match_confidence == "ambiguous" %}
             <span class="confidence">multiple invoices match this amount - review manually</span>
             {% else %}
@@ -114,7 +132,8 @@
                 {% endif %}
             </div>
             {% endif %}
-            {% if txn.explanation %}
+            {% if txn.match_confidence == "ambiguous" %}
+            {% elif txn.explanation %}
             <span class="confidence">🧠 {{ txn.explanation }}</span>
             {% else %}
             <form method="post" action="/web/reconciliation/{{ txn.id }}/explain" style="display:inline;"><button type="submit" class="secondary" style="font-size:0.8em;">🧠 Explain (AI)</button></form>

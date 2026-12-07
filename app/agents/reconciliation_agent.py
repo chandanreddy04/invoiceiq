@@ -155,6 +155,13 @@ def find_best_match(db: Session, org_id: int, txn: BankTransaction) -> tuple[Inv
     return likely[0][0], "likely"
 
 
+def choosable_invoices(db: Session, org_id: int, txn: BankTransaction) -> list[Invoice]:
+    """The invoices that fit an "ambiguous" transaction equally well - the ones a person picks
+    between. Read from the current ledger, so one paid or held since the page was shown drops out."""
+    fits = [inv for inv in _candidate_invoices(db, org_id, txn) if score_match(txn, inv) == "exact"]
+    return sorted(fits, key=lambda inv: (inv.due_date, inv.invoice_number))
+
+
 def _record_payment(db: Session, invoice: Invoice, txn: BankTransaction) -> Payment:
     """The one place this agent writes money-movement to the database.
     Reused as-is by cash_application_agent.apply_allocation() for the
@@ -188,6 +195,10 @@ def reconcile_transaction(db: Session, org_id: int, txn: BankTransaction) -> Non
 
     txn.match_confidence = confidence  # "likely" | "ambiguous" | None
     txn.suggested_invoice_id = invoice.id if invoice is not None else None
+    if confidence == "ambiguous":
+        # The page lists the invoices itself. Drop any stored AI note: it was written as if
+        # NO invoice had this amount, which is the opposite of the truth here.
+        txn.explanation = None
 
 
 def confirm_match(db: Session, invoice: Invoice, txn: BankTransaction) -> None:
