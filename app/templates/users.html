@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}Users and API keys - InvoiceIQ{% endblock %}
+{% block content %}
+<h1>👥 Users and API keys</h1>
+{% if notice %}<div class="flash {{ notice[0] }}">{{ notice[1] }}</div>{% endif %}
+{% if new_key %}
+<div class="flash success" role="alert">
+    <strong>Your new API key. Copy it now - it is shown only this once.</strong><br>
+    <code style="font-size:1.05em; word-break:break-all;">{{ new_key }}</code><br>
+    <span class="confidence">Send it as the header <code>Authorization: Bearer &lt;key&gt;</code> to <code>/invoices</code>, <code>/customers</code>, <code>/vendors</code>.</span>
+</div>
+{% endif %}
+
+<h3>People who can sign in</h3>
+<table>
+    <tr><th>Email</th><th>Role</th><th>Set a new password</th><th></th></tr>
+    {% for u in users %}
+    <tr>
+        <td>{{ u.email }}{% if u.id == current_user.id %} <span class="confidence">(you)</span>{% endif %}</td>
+        <td>{{ u.role.value }}</td>
+        <td>
+            <form method="post" action="/web/users/{{ u.id }}/password" style="display:inline;">
+                <input type="password" name="password" minlength="{{ min_length }}" autocomplete="new-password" placeholder="at least {{ min_length }} characters" required style="width:16em;display:inline-block;">
+                <button type="submit" class="secondary" style="margin-top:0;font-size:0.85em;">Set</button>
+            </form>
+        </td>
+        <td>
+            {% if u.id != current_user.id %}
+            <form method="post" action="/web/users/{{ u.id }}/delete" style="display:inline;" onsubmit="return confirm('Remove this user? Their API keys stop working too.');">
+                <button type="submit" class="secondary" style="margin-top:0;font-size:0.85em;">Remove</button>
+            </form>
+            {% endif %}
+        </td>
+    </tr>
+    {% endfor %}
+</table>
+
+<h3>Add a user</h3>
+<form method="post" action="/web/users">
+    <label>Email</label><input type="email" name="email" required>
+    <label>Role</label>
+    <select name="role"><option value="bookkeeper">bookkeeper</option><option value="owner">owner</option></select>
+    <label>Password (at least {{ min_length }} characters)</label>
+    <input type="password" name="password" minlength="{{ min_length }}" autocomplete="new-password" required>
+    <button type="submit">Add user</button>
+</form>
+
+<h3>API keys</h3>
+<p class="confidence">For a script or another program to use the JSON API. A key acts like a bookkeeper (it cannot change an invoice's review status) and appears in the audit log by its name.</p>
+{% if keys %}
+<table>
+    <tr><th>Name</th><th>Starts with</th><th>Created</th><th>Last used</th><th></th></tr>
+    {% for k in keys %}
+    <tr>
+        <td>{{ k.name }}</td>
+        <td><code>{{ k.prefix }}…</code></td>
+        <td>{{ k.created_at.strftime("%Y-%m-%d") }} <span class="confidence">by {{ k.created_by }}</span></td>
+        <td>{{ k.last_used_at.strftime("%Y-%m-%d %H:%M") if k.last_used_at else "never" }}</td>
+        <td>
+            {% if k.revoked_at %}<span class="confidence">revoked {{ k.revoked_at.strftime("%Y-%m-%d") }}</span>{% else %}
+            <form method="post" action="/web/api-keys/{{ k.id }}/revoke" style="display:inline;" onsubmit="return confirm('Revoke this key? Whatever uses it will stop working.');">
+                <button type="submit" class="secondary" style="margin-top:0;font-size:0.85em;">Revoke</button>
+            </form>{% endif %}
+        </td>
+    </tr>
+    {% endfor %}
+</table>
+{% endif %}
+<form method="post" action="/web/api-keys">
+    <label>New key's name (what will use it)</label><input type="text" name="name" maxlength="100" required>
+    <button type="submit">Create key</button>
+</form>
+{% endblock %}

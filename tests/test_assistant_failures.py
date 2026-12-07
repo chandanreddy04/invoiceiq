@@ -207,3 +207,61 @@ def test_the_orchestrator_reports_an_internal_error_instead_of_hiding_it(db_sess
 
     assert result["status"] == "error" and "could not answer" in result["answer"]
     assert result["notes"]
+
+
+# ------------------------------------- "what does X still owe?" must include part-paid invoices
+def test_a_model_that_reads_owe_as_unpaid_does_not_hide_part_paid_invoices(db_session, org, ledger, monkeypatch):
+    """Found by testing with the real local model: it set payment_status="unpaid", which listed nothing
+    for a customer whose only open invoice was part-paid (or silently left such invoices out)."""
+    model_says(monkeypatch, payment_status="unpaid", party_name="Downtown Catering")
+
+    result = fa.answer_question(db_session, org.id, "How much does Downtown Catering still owe after payments?")
+
+    assert numbers(result) == {"IN-DT-1"}
+    assert "50.00 still owed" in result["answer"]
+    assert "Total still owed on Downtown Catering's invoices: 50.00 USD." in result["answer"]
+    assert result["status"] == "adjusted" and any("part-paid" in n for n in result["notes"])
+    assert "money still owed (includes part-paid)" in result["interpretation"]
+    assert "status: unpaid" not in result["interpretation"]
+
+
+def test_only_invoices_with_money_left_are_listed(db_session, org, ledger, monkeypatch):
+    model_says(monkeypatch, party_name="Acme Corporation")
+    result = fa.answer_question(db_session, org.id, "What does Acme Corporation owe us?")
+    assert numbers(result) == {"OUT-OPEN"}                      # not the one already paid
+    assert "Total still owed on Acme Corporation's invoices: 900.00 USD." in result["answer"]
+
+
+def test_part_paid_and_unpaid_are_both_counted_and_totalled(db_session, org, ledger, monkeypatch):
+    model_says(monkeypatch, payment_status="unpaid", party_name="Flour Mill")
+    result = fa.answer_question(db_session, org.id, "How much is still owing to Flour Mill?")
+    assert numbers(result) == {"IN-OVERDUE"}
+    assert "1500.00 USD." in result["answer"]
+
+
+def test_a_party_that_owes_nothing_is_told_plainly(db_session, org, ledger, monkeypatch):
+    from app.models.models import Invoice, PaymentStatus
+    db_session.query(Invoice).filter(Invoice.invoice_number == "OUT-OPEN").one().payment_status = PaymentStatus.paid
+    db_session.commit()
+    model_says(monkeypatch, payment_status="unpaid", party_name="Acme Corporation")
+    result = fa.answer_question(db_session, org.id, "Does Acme Corporation still owe anything?")
+    assert result["answer"] == "Nothing is still owed on Acme Corporation's invoices."
+
+
+def test_a_question_that_says_unpaid_keeps_that_filter(db_session, org, ledger, monkeypatch):
+    model_says(monkeypatch, payment_status="unpaid")
+    result = fa.answer_question(db_session, org.id, "Show unpaid invoices we are owed")
+    assert result["intent"]["payment_status"] == "unpaid" and "IN-DT-1" not in numbers(result)
+
+
+def test_the_overall_what_do_i_owe_summary_is_unchanged(db_session, org, ledger, monkeypatch):
+    model_says(monkeypatch, wants_summary=True)
+    result = fa.answer_question(db_session, org.id, "What do I owe?")
+    assert "Outstanding payable" in result["answer"] and result["status"] == "ok"
+
+
+def test_a_list_of_what_is_owed_without_a_name_is_answered_not_called_unclear(db_session, org, ledger, monkeypatch):
+    model_says(monkeypatch)
+    result = fa.answer_question(db_session, org.id, "List invoices with money outstanding")
+    assert numbers(result) == {"OUT-OPEN", "IN-DT-1", "IN-OVERDUE"}
+    assert "Total still owed" not in result["answer"]           # money in and money out are not added together

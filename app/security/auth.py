@@ -49,13 +49,22 @@ def _sign(payload: str) -> str:
     return hmac.new(SECRET_KEY, payload.encode(), hashlib.sha256).hexdigest()
 
 
-def create_session_token(user_id: int) -> str:
+def create_session_token(user_id: int, password_hash: str = "") -> str:
+    """The signature covers the user's current password hash, so changing the
+    password ends every session signed in with the old one."""
     expiry = int(time.time()) + SESSION_MAX_AGE_SECONDS
     payload = f"{user_id}.{expiry}"
-    return f"{payload}.{_sign(payload)}"
+    return f"{payload}.{_sign(payload + password_hash)}"
 
 
-def verify_session_token(token: str) -> int | None:
+def claimed_user_id(token: str) -> int | None:
+    """Who the token SAYS it is - only to look up that user's password hash for
+    the real check. Never trust it on its own."""
+    head = token.split(".", 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+def verify_session_token(token: str, password_hash: str = "") -> int | None:
     """Returns the user_id if the token is validly signed and not
     expired, else None. Never trusts the token's claimed user_id
     without checking the signature first."""
@@ -65,7 +74,7 @@ def verify_session_token(token: str) -> int | None:
         return None
 
     payload = f"{user_id_str}.{expiry_str}"
-    if not hmac.compare_digest(_sign(payload), signature):
+    if not hmac.compare_digest(_sign(payload + password_hash), signature):
         return None
     if int(expiry_str) < time.time():
         return None

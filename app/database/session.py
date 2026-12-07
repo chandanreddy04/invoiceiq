@@ -48,6 +48,7 @@ _MIGRATIONS = [
     ("resolver_cases", "onaccount_amount", "NUMERIC(12, 2)"),
     ("stripe_payments", "payment_intent_id", "VARCHAR(255)"),
     ("stripe_payments", "reversed_amount", "NUMERIC(12, 2)"),
+    ("stripe_payments", "fee_amount", "NUMERIC(12, 2)"),
 ]
 
 # Separate from _MIGRATIONS above because a plain ADD COLUMN never

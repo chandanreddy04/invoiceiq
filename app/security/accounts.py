@@ -8,7 +8,8 @@ site could sign in as the owner - who can approve, write amounts off and
 download a full backup.
 
 Set OWNER_PASSWORD and BOOKKEEPER_PASSWORD in the environment and the app sets
-those passwords at startup. It applies to users that ALREADY exist, which is
+those passwords at startup - once per new value: a password later changed in the
+app stays changed, until you give the setting a different value. It applies to users that ALREADY exist, which is
 the case that matters: seeding skips a database that has users, so a seed-time
 setting alone would never reach a live site. Leaving the variables unset changes
 nothing.
@@ -16,9 +17,7 @@ nothing.
 Rules: at least MIN_PASSWORD_LENGTH characters and not one of the published
 ones. A value that breaks a rule is ignored with an error in the log - the app
 still starts, and the owner's Dashboard keeps warning. Passwords are never
-logged. Changing a password does not end sessions already signed in (they are
-signed cookies lasting up to 8 hours); change SECRET_KEY as well to end them
-immediately.
+logged. Changing a password ends every session signed in with the old one.
 """
 
 import logging
@@ -26,7 +25,7 @@ import logging
 from sqlalchemy.orm import Session
 
 from app.core import config
-from app.models.models import AuditLog, User
+from app.models.models import AppliedPassword, AuditLog, User
 from app.security.auth import hash_password, verify_password
 
 logger = logging.getLogger(__name__)
@@ -51,7 +50,8 @@ def _configured() -> dict[str, tuple[str, str]]:
 
 
 def apply_configured_passwords(db: Session) -> list[str]:
-    """Set each configured password on its seeded user. Idempotent: an
+    """Set each configured password on its seeded user, when the setting is new
+    or its value has changed since it was last applied. Idempotent: an
     unchanged value writes nothing. Returns the emails whose password changed."""
     changed = []
     for email, (variable, password) in _configured().items():
@@ -67,12 +67,18 @@ def apply_configured_passwords(db: Session) -> list[str]:
         if user is None:
             logger.warning("%s is set but there is no user %s; nothing changed.", variable, email)
             continue
-        if verify_password(password, user.password_hash):
-            continue
-        user.password_hash = hash_password(password)
-        db.add(AuditLog(entity_type="user", entity_id=user.id, action="password_set_from_environment", performed_by="system"))
-        changed.append(email)
-        logger.info("Password for %s set from %s.", email, variable)
+        record = db.query(AppliedPassword).filter(AppliedPassword.email == email).first()
+        if record is not None and verify_password(password, record.applied_hash):
+            continue                      # same setting as last time: leave whatever the app has since set
+        if not verify_password(password, user.password_hash):
+            user.password_hash = hash_password(password)
+            db.add(AuditLog(entity_type="user", entity_id=user.id, action="password_set_from_environment", performed_by="system"))
+            changed.append(email)
+            logger.info("Password for %s set from %s.", email, variable)
+        if record is None:
+            db.add(AppliedPassword(email=email, applied_hash=hash_password(password)))
+        else:
+            record.applied_hash = hash_password(password)
     db.commit()
     return changed
 

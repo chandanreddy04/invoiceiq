@@ -28,6 +28,16 @@ APP_ENV = os.getenv("APP_ENV", "development")
 # startup to existing users too - see app/security/accounts.py. Unset = unchanged.
 OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "")
 BOOKKEEPER_PASSWORD = os.getenv("BOOKKEEPER_PASSWORD", "")
+
+# A free hosted database is deleted when it lapses. Put its expiry date here
+# (YYYY-MM-DD, from the host's dashboard) and the owner is warned ahead of time.
+DATABASE_EXPIRES_ON = os.getenv("DATABASE_EXPIRES_ON", "")
+DATABASE_EXPIRY_WARN_DAYS = int(os.getenv("DATABASE_EXPIRY_WARN_DAYS", "10"))
+
+# Failed logins allowed before the login page makes you wait (see app/security/throttle.py).
+LOGIN_MAX_FAILURES_PER_SOURCE = int(os.getenv("LOGIN_MAX_FAILURES_PER_SOURCE", "5"))
+LOGIN_MAX_FAILURES_PER_ACCOUNT = int(os.getenv("LOGIN_MAX_FAILURES_PER_ACCOUNT", "20"))
+LOGIN_WINDOW_MINUTES = int(os.getenv("LOGIN_WINDOW_MINUTES", "15"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./data/invoiceiq.db")

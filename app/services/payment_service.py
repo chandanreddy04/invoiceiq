@@ -203,7 +203,45 @@ def record_checkout_payment(db: Session, session) -> str:
         db.rollback()
         return "duplicate"
     logger.info("Invoice %s: recorded Stripe payment of %s (session %s)", invoice.id, amount, session_id)
+    if isinstance(intent, str):
+        record_fee(db, session_id, intent, currency)
     return "recorded"
+
+
+def record_fee(db: Session, session_id: str, payment_intent: str, currency: str) -> Decimal | None:
+    """Ask Stripe what it kept from a payment and remember it. Best effort and
+    AFTER the payment is safely recorded: if Stripe cannot be asked, or has not
+    settled the fee yet, the payment stands and the fee stays unknown.
+
+    The fee comes from the charge's balance transaction, which is in the
+    account's settlement currency; if that differs from the invoice's currency
+    it is not recorded (it would not be an amount of this invoice).
+
+    Built from Stripe's documented objects; NOT verified against real Stripe."""
+    if not is_configured():
+        return None
+    try:
+        intent = stripe.PaymentIntent.retrieve(
+            payment_intent, expand=["latest_charge.balance_transaction"], api_key=STRIPE_SECRET_KEY,
+        )
+        balance = _field(_field(intent, "latest_charge") or {}, "balance_transaction")
+        if balance is None or isinstance(balance, str) or (_field(balance, "currency") or "").lower() != currency.lower():
+            return None
+        fee = _amount_from_smallest_unit(int(_field(balance, "fee")), currency)
+        row = db.query(StripePayment).filter(StripePayment.session_id == session_id).one()
+        row.fee_amount = fee
+        db.commit()
+        return fee
+    except Exception:
+        db.rollback()
+        logger.warning("Could not read Stripe's fee for session %s", session_id, exc_info=True)
+        return None
+
+
+def fees_by_payment(db: Session, invoice_id: int) -> dict[int, Decimal]:
+    """payment id -> Stripe fee, for the payments of one invoice where it is known."""
+    rows = db.query(StripePayment).filter(StripePayment.invoice_id == invoice_id, StripePayment.fee_amount.isnot(None))
+    return {r.payment_id: r.fee_amount for r in rows}
 
 
 

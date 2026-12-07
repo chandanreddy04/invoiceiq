@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.models.models import User, UserRole
-from app.security.auth import verify_session_token
+from app.security.auth import claimed_user_id, verify_session_token
+from app.services import api_key_service
 
 SESSION_COOKIE_NAME = "session"
 
@@ -24,10 +25,11 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User | 
     token = request.cookies.get(SESSION_COOKIE_NAME)
     if not token:
         return None
-    user_id = verify_session_token(token)
-    if user_id is None:
+    claimed = claimed_user_id(token)
+    user = db.get(User, claimed) if claimed is not None else None
+    if user is None or verify_session_token(token, user.password_hash) != user.id:
         return None
-    return db.get(User, user_id)
+    return user
 
 
 def require_login(request: Request, db: Session = Depends(get_db)) -> User:
@@ -38,9 +40,16 @@ def require_login(request: Request, db: Session = Depends(get_db)) -> User:
 
 
 def require_api_user(request: Request, db: Session = Depends(get_db)) -> User:
-    """The JSON API's login gate. Same session cookie as the web UI (sign
-    in at /web/login), but a failure is a JSON 401 - never the web UI's
-    redirect to an HTML login page, which an API client cannot use."""
+    """The JSON API's login gate: an API key (`Authorization: Bearer iq_...`,
+    see api_key_service) or the web UI's session cookie. A failure is a JSON
+    401 - never the web UI's redirect to an HTML login page, which an API client
+    cannot use. A request that PRESENTS a key is judged on the key alone."""
+    authorization = request.headers.get("authorization", "")
+    if authorization.lower().startswith("bearer "):
+        principal = api_key_service.authenticate(db, authorization[7:].strip())
+        if principal is None:
+            raise HTTPException(status_code=401, detail="Authentication required: that API key is not valid.")
+        return principal
     user = get_current_user(request, db)
     if user is None:
         raise HTTPException(
