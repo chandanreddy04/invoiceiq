@@ -36,13 +36,13 @@ from app.models.models import (
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
-from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service, payment_service, user_service, api_key_service
+from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service, payment_service, user_service, api_key_service, balance_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
-from app.services.validation_service import InvoiceValidationError
+from app.services.validation_service import InvoiceValidationError, OwnerApprovalNeeded
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
 from app.tools import invoice_tools
 from app.security.auth import verify_password, create_session_token
-from app.security import accounts
+from app.security import accounts, approval_limit
 from app.security.request_checks import client_address, safe_next
 from app.security.throttle import login_throttle
 from app.security.deps import require_login, require_owner, get_current_user, SESSION_COOKIE_NAME
@@ -50,6 +50,8 @@ from app.security.deps import require_login, require_owner, get_current_user, SE
 router = APIRouter(prefix="/web", tags=["web"])
 templates = Jinja2Templates(directory="app/templates")
 templates.env.filters["money"] = invoice_tools.format_money_by_currency
+templates.env.globals["needs_owner"] = approval_limit.needs_owner
+templates.env.globals["approval_limit"] = approval_limit.limit
 logger = logging.getLogger(__name__)
 
 DEFAULT_ORG_ID = 1
@@ -510,15 +512,25 @@ def web_export_general_ledger_csv(
 async def web_bulk_mark_paid(request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     form = await request.form()
     invoice_ids = [int(v) for v in form.getlist("invoice_ids")]
+    refused = 0
     for invoice_id in invoice_ids:
         invoice = db.query(Invoice).filter(Invoice.id == invoice_id, Invoice.organization_id == DEFAULT_ORG_ID).first()
         if invoice is None:
             continue
-        invoice_service.update_invoice(db, invoice, InvoiceUpdate(payment_status=PaymentStatus.paid))
+        try:
+            invoice_service.update_invoice(
+                db, invoice, InvoiceUpdate(payment_status=PaymentStatus.paid), is_owner=current_user.role == UserRole.owner,
+            )
+        except OwnerApprovalNeeded:
+            refused += 1
+            _audit(db, "invoice", invoice.id, "mark_paid_refused_needs_owner", current_user.email)
+            continue
         _audit(db, "invoice", invoice.id, "bulk_mark_paid", current_user.email)
 
     from urllib.parse import urlencode
     keep = {k: v for k in ("direction", "payment_status", "q") if (v := form.get(k))}
+    if refused:
+        keep["needs_owner"] = refused
     qs = urlencode(keep)
     return RedirectResponse(f"/web/invoices{'?' + qs if qs else ''}", status_code=303)
 
@@ -808,31 +820,32 @@ def web_view_invoice(invoice_id: int, request: Request, credit: str = "", db: Se
         # a clean "not found." A missing/deleted invoice_id should 404,
         # same as web_view_source_pdf already does for a missing file.
         raise HTTPException(status_code=404, detail="Invoice not found.")
+    return _invoice_page(request, db, invoice, current_user, credit_notice=_CREDIT_NOTICES.get(credit))
+
+
+def _invoice_page(request: Request, db: Session, invoice: Invoice, current_user: User, *,
+                  credit_notice=None, error: str | None = None, status_code: int = 200):
+    """The one way the saved-invoice page is built - for viewing it AND for showing why an edit was
+    refused. The refusal used to pass only some of this, so for a customer invoice it crashed."""
     vendors = db.query(Vendor).filter(Vendor.organization_id == DEFAULT_ORG_ID).all()
     customers = db.query(Customer).filter(Customer.organization_id == DEFAULT_ORG_ID).all()
-    fraud_flag = (
-        db.query(FraudFlag).filter(FraudFlag.invoice_id == invoice_id).order_by(FraudFlag.created_at.desc()).first()
-        if invoice else None
-    )
-    comms = (
-        db.query(Communication).filter(Communication.invoice_id == invoice_id).order_by(Communication.created_at.desc()).all()
-        if invoice else []
-    )
-    credit_notes = credit_note_service.get_credit_notes_for_invoice(db, invoice_id) if invoice else []
-    remaining_creditable = credit_note_service.remaining_creditable(db, invoice) if invoice else None
-    paid_total = credit_note_service.total_paid(db, invoice_id) if invoice else None
-    usable_credits = on_account_service.available_for_invoice(db, invoice) if remaining_creditable else []
-    stripe_fees = payment_service.fees_by_payment(db, invoice_id)
+    fraud_flag = db.query(FraudFlag).filter(FraudFlag.invoice_id == invoice.id).order_by(FraudFlag.created_at.desc()).first()
+    comms = db.query(Communication).filter(Communication.invoice_id == invoice.id).order_by(Communication.created_at.desc()).all()
+    remaining_creditable = credit_note_service.remaining_creditable(db, invoice)
     return templates.TemplateResponse(
         "invoice_form.html",
         {
             "request": request, "invoice": invoice, "vendors": vendors, "customers": customers,
-            "usable_credits": usable_credits, "stripe_fees": stripe_fees, "credit_notice": _CREDIT_NOTICES.get(credit),
+            "usable_credits": on_account_service.available_for_invoice(db, invoice) if remaining_creditable else [],
+            "stripe_fees": payment_service.fees_by_payment(db, invoice.id), "credit_notice": credit_notice,
             "values": {}, "line_items": None, "extraction": None,
-            "form_action": f"/web/invoices/{invoice_id}", "fraud_flag": fraud_flag, "comms": comms,
-            "credit_notes": credit_notes, "remaining_creditable": remaining_creditable, "paid_total": paid_total,
-            "current_user": current_user,
+            "form_action": f"/web/invoices/{invoice.id}", "fraud_flag": fraud_flag, "comms": comms,
+            "credit_notes": credit_note_service.get_credit_notes_for_invoice(db, invoice.id),
+            "remaining_creditable": remaining_creditable,
+            "paid_total": credit_note_service.total_paid(db, invoice.id),
+            "current_user": current_user, "error": error,
         },
+        status_code=status_code,
     )
 
 
@@ -916,19 +929,12 @@ async def web_update_invoice(invoice_id: int, request: Request, db: Session = De
             # Omitted entirely (not passed as None) so exclude_unset leaves it untouched.
             items=items,
         )
-        invoice_service.update_invoice(db, invoice, payload)
+        invoice_service.update_invoice(db, invoice, payload, is_owner=current_user.role == UserRole.owner)
         _audit(db, "invoice", invoice_id, "update", current_user.email, {"fields": list(payload.model_dump(exclude_unset=True).keys())})
     except (InvoiceValidationError, ValueError) as e:
-        vendors = db.query(Vendor).filter(Vendor.organization_id == DEFAULT_ORG_ID).all()
-        customers = db.query(Customer).filter(Customer.organization_id == DEFAULT_ORG_ID).all()
-        return templates.TemplateResponse(
-            "invoice_form.html",
-            {
-                "request": request, "invoice": invoice, "vendors": vendors, "customers": customers,
-                "values": {}, "form_action": f"/web/invoices/{invoice_id}", "error": str(e), "current_user": current_user,
-            },
-            status_code=422,
-        )
+        if isinstance(e, OwnerApprovalNeeded):
+            _audit(db, "invoice", invoice_id, "mark_paid_refused_needs_owner", current_user.email)
+        return _invoice_page(request, db, invoice, current_user, error=str(e), status_code=422)
     return RedirectResponse(f"/web/invoices/{invoice_id}", status_code=303)
 
 
@@ -1171,6 +1177,7 @@ _RESOLVER_NOTICES = {
     "writeoff_changed": ("", "Nothing was written off: the ledger changed since this was offered, so it was re-checked and is shown again below."),
     "writeoff_stale": ("", "Nothing was written off or applied: the invoice no longer owes what it did (it may have been paid, credited or rejected)."),
     "not_open": ("", "That transaction is no longer waiting for review."),
+    "payment_needs_owner": ("", "Nothing was recorded: this amount is above the owner-approval limit. Ask the account owner to do it."),
     "chosen": ("success", "Applied. The payment was recorded against the invoice you chose."),
     "choice_stale": ("", "Nothing was recorded: that invoice no longer owes this amount (it may have been paid, credited or held for review). The page now shows the current picture."),
     "choice_needs_owner": ("", "Nothing was recorded: this amount is above the owner-approval limit. Ask the account owner to choose."),
@@ -1225,6 +1232,9 @@ def web_reconciliation_explain(txn_id: int, db: Session = Depends(get_db), curre
 def web_reconciliation_confirm(txn_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
     if txn is not None and txn.status == "unmatched" and txn.suggested_invoice_id is not None:
+        if approval_limit.needs_owner(txn.amount, current_user):
+            _audit(db, "bank_transaction", txn_id, "confirm_match_refused_needs_owner", current_user.email)
+            return RedirectResponse("/web/reconciliation?msg=payment_needs_owner", status_code=303)
         invoice = db.get(Invoice, txn.suggested_invoice_id)
         if invoice is not None:
             reconciliation_agent.confirm_match(db, invoice, txn)
@@ -1250,7 +1260,7 @@ def web_reconciliation_choose(
         invoice = next((i for i in reconciliation_agent.choosable_invoices(db, DEFAULT_ORG_ID, txn) if i.id == invoice_id), None)
         if invoice is None:
             code = "choice_stale"
-        elif abs(txn.amount) > config.RESOLVER_OWNER_APPROVAL_ABOVE and current_user.role != UserRole.owner:
+        elif approval_limit.needs_owner(txn.amount, current_user):
             code = "choice_needs_owner"
         else:
             reconciliation_agent.confirm_match(db, invoice, txn)
@@ -1271,6 +1281,9 @@ def web_reconciliation_apply_allocation(txn_id: int, db: Session = Depends(get_d
     cash_application_agent.apply_allocation()'s docstring."""
     txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
     if txn is not None and txn.status == "unmatched" and txn.allocations:
+        if approval_limit.needs_owner(txn.amount, current_user):
+            _audit(db, "bank_transaction", txn_id, "apply_allocation_refused_needs_owner", current_user.email)
+            return RedirectResponse("/web/reconciliation?msg=payment_needs_owner", status_code=303)
         invoice_ids = [a.invoice_id for a in txn.allocations]
         applied = cash_application_agent.apply_allocation(db, txn)
         db.commit()
@@ -1660,6 +1673,7 @@ def web_generate_pay_link(invoice_id: int, db: Session = Depends(get_db), curren
 
 _CREDIT_NOTICES = {
     "applied": ("success", "Applied. The on-account credit was used to pay this invoice."),
+    "needs_owner": ("error", "Nothing was applied: only the account owner can apply an amount, or settle an invoice, above the owner-approval limit."),
     "invalid": ("error", "Nothing was applied: that amount is not available (it may exceed the credit, or what the invoice still owes), or the invoice is held for review."),
 }
 
@@ -1677,6 +1691,11 @@ async def web_apply_on_account_credit(invoice_id: int, request: Request, db: Ses
     try:
         credit = db.get(OnAccountCredit, int(form.get("credit_id") or 0))
         amount = Decimal(form.get("amount") or "0")
+        # a large amount, or one that finishes off a large invoice, is the owner's call
+        settles = amount >= balance_service.remaining_balance(db, invoice)
+        if approval_limit.needs_owner(amount, current_user) or (settles and approval_limit.needs_owner(invoice.total, current_user)):
+            _audit(db, "invoice", invoice.id, "apply_credit_refused_needs_owner", current_user.email, {"amount": str(amount)})
+            return RedirectResponse(f"/web/invoices/{invoice_id}?credit=needs_owner", status_code=303)
         if credit is not None:
             on_account_service.apply_credit(db, credit, invoice, amount, applied_by=current_user.email)
             _audit(db, "invoice", invoice_id, "apply_credit", current_user.email, {"credit_id": credit.id, "amount": str(amount)})

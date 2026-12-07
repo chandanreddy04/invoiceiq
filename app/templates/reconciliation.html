@@ -72,7 +72,9 @@
         </td>
         <td>{{ txn.match_confidence or ("allocation proposed" if txn.allocations else "-") }}</td>
         <td style="white-space:nowrap;">
-            {% if txn.suggested_invoice %}
+            {% if (txn.suggested_invoice or txn.allocations) and needs_owner(txn.amount, current_user) %}
+            <span class="confidence">⚠️ above {{ owner_limit }}: owner only</span>
+            {% elif txn.suggested_invoice %}
             <form method="post" action="/web/reconciliation/{{ txn.id }}/confirm" style="display:inline;"><button type="submit" style="font-size:0.85em;">✅ Confirm</button></form>
             {% elif txn.allocations and not (rc and rc.status == "proposal" and txn.id not in allocation_disagrees) %}
             {# when the Resolver proposes the very same thing, only its own button is shown (it has the owner limit) #}

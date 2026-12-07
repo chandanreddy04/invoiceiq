@@ -15,7 +15,9 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.models.models import Invoice, InvoiceItem, InvoiceDirection, InvoiceStatus, PaymentStatus, Vendor, Customer
 from app.schemas.invoice import InvoiceCreate, InvoiceUpdate
+from app.security import approval_limit
 from app.services.validation_service import (
+    OwnerApprovalNeeded,
     calculate_invoice_totals,
     validate_invoice_input,
     InvoiceValidationError,
@@ -175,7 +177,7 @@ def _material_snapshot(invoice: Invoice) -> tuple:
     )
 
 
-def update_invoice(db: Session, invoice: Invoice, payload: InvoiceUpdate) -> Invoice:
+def update_invoice(db: Session, invoice: Invoice, payload: InvoiceUpdate, is_owner: bool = False) -> Invoice:
     """Raises InvoiceValidationError (from validation_service) on bad input.
 
     Everything is validated BEFORE anything is changed, so a rejected edit
@@ -241,6 +243,14 @@ def update_invoice(db: Session, invoice: Invoice, payload: InvoiceUpdate) -> Inv
                     f"The total cannot go below {settled} {invoice.currency}, which is already paid or credited. "
                     "Issue a credit note to correct a billed amount."
                 )
+
+    # Marking a large invoice paid is the owner's call. The larger of the old and new total counts,
+    # so lowering the amount in the same edit does not get round it.
+    marking_paid = data.get("payment_status") == PaymentStatus.paid and invoice.payment_status != PaymentStatus.paid
+    if marking_paid and not is_owner and max(invoice.total, new_total) > approval_limit.limit():
+        raise OwnerApprovalNeeded(
+            f"Only the account owner can mark an invoice above {approval_limit.limit()} as paid. Nothing was changed."
+        )
 
     # --- validated: now apply -------------------------------------------------
     for field, value in data.items():

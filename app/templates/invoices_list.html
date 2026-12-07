@@ -39,6 +39,9 @@
 </p>
 
 {% if invoices %}
+{% if request.query_params.get("needs_owner", "").isdigit() %}
+<div class="flash error">{{ request.query_params.get("needs_owner") }} invoice(s) above {{ approval_limit() }} were not marked paid: only the account owner can do that.</div>
+{% endif %}
 <form method="post" action="/web/invoices/bulk-mark-paid" id="bulk-form">
     <input type="hidden" name="direction" value="{{ direction or '' }}">
     <input type="hidden" name="payment_status" value="{{ payment_status or '' }}">
@@ -53,7 +56,7 @@
         </tr>
         {% for inv in invoices %}
         <tr>
-            <td><input type="checkbox" class="row-check" name="invoice_ids" value="{{ inv.id }}" {% if inv.payment_status.value == "paid" %}disabled{% endif %}></td>
+            <td><input type="checkbox" class="row-check" name="invoice_ids" value="{{ inv.id }}" {% if inv.payment_status.value == "paid" %}disabled{% elif needs_owner(inv.total, current_user) %}disabled title="Above {{ approval_limit() }}: only the account owner can mark this paid"{% endif %}></td>
             <td><a href="/web/invoices/{{ inv.id }}">{{ inv.id }}</a></td>
             <td>{{ inv.direction.value }}</td>
             <td>{{ inv.invoice_number }}</td>
