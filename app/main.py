@@ -48,6 +48,21 @@ def on_startup() -> None:
     except Exception:
         logger.exception("Demo data auto-seed failed - app will still start, but may have no login users")
 
+    # A real deployment replaces the seeded logins' published passwords through the
+    # environment (see app/security/accounts.py). Its own try: a failure here must
+    # be loud but must not take the site down.
+    try:
+        from app.security import accounts
+        db = SessionLocal()
+        try:
+            accounts.apply_configured_passwords(db)
+            if APP_ENV == "production" and (weak := accounts.accounts_using_published_password(db)):
+                logger.warning("Published demo password still in use for: %s. Set OWNER_PASSWORD / BOOKKEEPER_PASSWORD.", ", ".join(weak))
+        finally:
+            db.close()
+    except Exception:
+        logger.exception("Applying configured passwords failed - the previous passwords remain in effect")
+
     # Documents the old upload code left on disk become durable too. Never blocks startup.
     try:
         from app.services import document_service

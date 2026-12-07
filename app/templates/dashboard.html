@@ -4,6 +4,14 @@
 <h1>📊 Dashboard</h1>
 <p>Maple Street Bakery Supply Co.</p>
 
+{% if published_password_accounts %}
+<div class="flash error" role="alert" style="background:#f8d7da;color:#721c24;">
+    <strong>🔓 Anyone can sign in to this site.</strong>
+    {{ published_password_accounts|join(" and ") }} still use{{ 's' if published_password_accounts|length == 1 else '' }} the password published in the project's code.
+    Set <code>OWNER_PASSWORD</code> and <code>BOOKKEEPER_PASSWORD</code> (12+ characters) in this deployment's environment and restart it.
+</div>
+{% endif %}
+
 {% if disputes %}
 <div class="flash error" role="alert" style="background:#f8d7da;color:#721c24;">
     <strong>⚠️ {{ disputes|length }} open card dispute{{ '' if disputes|length == 1 else 's' }}.</strong>

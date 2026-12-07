@@ -23,6 +23,11 @@ load_dotenv()  # populates os.environ from a .env file if one exists; a no-op ot
 
 APP_NAME = os.getenv("APP_NAME", "InvoiceIQ")
 APP_ENV = os.getenv("APP_ENV", "development")
+
+# Replace the seeded logins' published passwords on a real deployment. Applied at
+# startup to existing users too - see app/security/accounts.py. Unset = unchanged.
+OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "")
+BOOKKEEPER_PASSWORD = os.getenv("BOOKKEEPER_PASSWORD", "")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./data/invoiceiq.db")

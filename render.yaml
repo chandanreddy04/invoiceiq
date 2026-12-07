@@ -33,6 +33,12 @@ services:
         generateValue: true
       - key: APP_NAME
         value: InvoiceIQ
+      # Replace the seeded logins' passwords, which are published in this repository.
+      # 12+ characters. sync: false = enter them in the Render dashboard; never commit them.
+      - key: OWNER_PASSWORD
+        sync: false
+      - key: BOOKKEEPER_PASSWORD
+        sync: false
       - key: APP_ENV
         value: production
       - key: LOG_LEVEL

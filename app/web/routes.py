@@ -42,6 +42,7 @@ from app.services.validation_service import InvoiceValidationError
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
 from app.tools import invoice_tools
 from app.security.auth import verify_password, create_session_token
+from app.security import accounts
 from app.security.deps import require_login, require_owner, get_current_user, SESSION_COOKIE_NAME
 
 router = APIRouter(prefix="/web", tags=["web"])
@@ -162,7 +163,7 @@ def _audit(db: Session, entity_type: str, entity_id: int, action: str, performed
 def web_login_form(request: Request, next: str = "/web/dashboard", db: Session = Depends(get_db)):
     if get_current_user(request, db) is not None:
         return RedirectResponse(next, status_code=303)
-    return templates.TemplateResponse("login.html", {"request": request, "next": next})
+    return templates.TemplateResponse("login.html", {"request": request, "next": next, "show_demo_hint": config.APP_ENV != "production"})
 
 
 @router.post("/login", response_class=HTMLResponse)
@@ -195,8 +196,11 @@ def web_dashboard(request: Request, db: Session = Depends(get_db), current_user:
     is_owner = current_user.role == UserRole.owner
     backup = backup_service.backup_status(db) if is_owner else None
     disputes = payment_service.open_disputes(db) if is_owner else []
+    # Only on a production deployment: locally the published demo passwords are the point.
+    published = accounts.accounts_using_published_password(db) if is_owner and config.APP_ENV == "production" else []
     return templates.TemplateResponse("dashboard.html", {
         "request": request, "stats": stats, "backup": backup, "disputes": disputes, "current_user": current_user,
+        "published_password_accounts": published,
     })
 
 

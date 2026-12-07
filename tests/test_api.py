@@ -2372,3 +2372,60 @@ def test_an_open_dispute_is_flagged_to_the_owner_on_the_dashboard_until_it_close
     db = client.session_factory()
     assert db.get(Invoice, invoice_id).payment_status.value == "unpaid"          # the lost dispute reversed the payment
     db.close()
+
+
+# --- Published demo passwords on a real deployment --------------------------------
+
+def _add_published_accounts(client):
+    from app.security import accounts
+    db = client.session_factory()
+    for email, role in ((accounts.OWNER_EMAIL, UserRole.owner), (accounts.BOOKKEEPER_EMAIL, UserRole.bookkeeper)):
+        db.add(User(organization_id=1, email=email, role=role, password_hash=hash_password(accounts.PUBLISHED_PASSWORDS[email])))
+    db.commit()
+    db.close()
+
+
+def test_production_warns_the_owner_while_a_published_password_is_in_use(client, monkeypatch):
+    from app.core import config
+    _add_published_accounts(client)
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    monkeypatch.setattr(config, "APP_ENV", "production")
+    page = client.get("/web/dashboard").text
+    assert "Anyone can sign in to this site" in page and "owner@maplestreet.example" in page
+
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert "Anyone can sign in" not in client.get("/web/dashboard").text         # the owner's to fix
+
+
+def test_a_local_development_run_does_not_nag_about_demo_passwords(client, monkeypatch):
+    from app.core import config
+    _add_published_accounts(client)
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    monkeypatch.setattr(config, "APP_ENV", "development")
+    assert "Anyone can sign in" not in client.get("/web/dashboard").text
+
+
+def test_after_the_override_the_old_published_password_no_longer_signs_in(client, monkeypatch):
+    from app.core import config
+    from app.security import accounts
+    _add_published_accounts(client)
+    published = accounts.PUBLISHED_PASSWORDS[accounts.OWNER_EMAIL]
+    assert _login(client, accounts.OWNER_EMAIL, published).status_code == 303
+    client.cookies.clear()
+
+    monkeypatch.setattr(config, "OWNER_PASSWORD", "a-long-new-owner-password")
+    db = client.session_factory()
+    accounts.apply_configured_passwords(db)
+    db.close()
+
+    assert _login(client, accounts.OWNER_EMAIL, published).status_code == 401
+    assert _login(client, accounts.OWNER_EMAIL, "a-long-new-owner-password").status_code == 303
+
+
+def test_the_demo_credentials_hint_is_hidden_in_production(client, monkeypatch):
+    from app.core import config
+    client.auto_login = False
+    monkeypatch.setattr(config, "APP_ENV", "development")
+    assert "Demo credentials" in client.get("/web/login").text
+    monkeypatch.setattr(config, "APP_ENV", "production")
+    assert "Demo credentials" not in client.get("/web/login").text

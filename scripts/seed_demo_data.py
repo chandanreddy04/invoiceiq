@@ -17,10 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.database.session import SessionLocal, init_db
 from app.models.models import Organization, Customer, Vendor, User, UserRole
+from app.security.accounts import BOOKKEEPER_EMAIL, OWNER_EMAIL, PUBLISHED_PASSWORDS
 from app.security.auth import hash_password
 
-DEMO_OWNER_PASSWORD = "owner-demo-pass123"
-DEMO_BOOKKEEPER_PASSWORD = "bookkeeper-demo-pass123"
+DEMO_OWNER_PASSWORD = PUBLISHED_PASSWORDS[OWNER_EMAIL]
+DEMO_BOOKKEEPER_PASSWORD = PUBLISHED_PASSWORDS[BOOKKEEPER_EMAIL]
 
 
 def seed_org_and_parties(db) -> Organization:
@@ -56,11 +57,11 @@ def seed_users(db, org: Organization) -> None:
         return
 
     owner = User(
-        organization_id=org.id, email="owner@maplestreet.example",
+        organization_id=org.id, email=OWNER_EMAIL,
         password_hash=hash_password(DEMO_OWNER_PASSWORD), role=UserRole.owner,
     )
     bookkeeper = User(
-        organization_id=org.id, email="bookkeeper@maplestreet.example",
+        organization_id=org.id, email=BOOKKEEPER_EMAIL,
         password_hash=hash_password(DEMO_BOOKKEEPER_PASSWORD), role=UserRole.bookkeeper,
     )
     db.add_all([owner, bookkeeper])
