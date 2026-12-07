@@ -93,7 +93,8 @@ ground truth (400), against the old Reconciliation + Cash Application pipeline:
   3 wrong-confident, 4 unsupported proposals, 3 missed.
 - 400 random ledgers: Resolver 172 right, 209 escalated, 5 wrong-confident
   (amount coincidences nothing can detect), 14 misled by a memo that cites the wrong
-  invoice and also fits; old pipeline 101 right, 180 wrong.
+  invoice and also fits; old pipeline 99 right, 138 wrong (it was 101 and 180 before it
+  stopped suggesting a split or part payment when whole invoices owe exactly the amount).
 - The 22 scenarios were written alongside the rules, so the stress run is the
   fairer number. Its ledgers are far more collision-heavy than real life.
 - 28 "semantic" cases plain amount/name matching cannot settle: with line-item

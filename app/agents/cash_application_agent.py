@@ -171,6 +171,9 @@ def propose_allocation(db: Session, org_id: int, txn: BankTransaction) -> None:
     SuggestedAllocation rows only - never a Payment."""
     db.query(SuggestedAllocation).filter(SuggestedAllocation.bank_transaction_id == txn.id).delete()
 
+    if txn.match_confidence == "ambiguous":
+        return  # whole invoices already owe exactly this: a person picks one, not a split or part payment
+
     split = find_split_candidates(db, org_id, txn)
     if split:
         remaining = balance_service.remaining_balances(db, split)

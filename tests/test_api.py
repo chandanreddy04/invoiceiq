@@ -2133,25 +2133,41 @@ def test_writing_off_requires_login(client):
     assert resp.status_code in (302, 303, 307) and "login" in resp.headers["location"]
 
 
-def test_the_page_warns_when_the_older_agents_suggestion_is_not_supported_by_the_resolver(client):
-    """Found by looking at the page: a 300 receipt that fits two 300 invoices exactly was offered, with a one-click
-    button, as a 'partial payment' of an unrelated 1000 invoice - right beside the Resolver saying it could not tell."""
+def _cedar_ledger(client, with_two_exact: bool):
     from app.models.models import Organization
     from scripts.resolver_scenarios import Ledger
     _login(client, OWNER_EMAIL, OWNER_PASSWORD)
     db = client.session_factory()
     ledger = Ledger(db, org=db.get(Organization, 1))
-    cedar = ledger.customer("Cedar Cafe")
-    ledger.invoice("INV-8001", cedar, "300.00")
-    ledger.invoice("INV-8002", cedar, "300.00")
+    if with_two_exact:
+        cedar = ledger.customer("Cedar Cafe")
+        ledger.invoice("INV-8001", cedar, "300.00")
+        ledger.invoice("INV-8002", cedar, "300.00")
     ledger.invoice("INV-9000", ledger.customer("Birch Bistro"), "1000.00")
     ledger.bank("300.00", "WIRE 9921")
     db.close()
 
+
+def test_the_page_warns_when_the_older_agents_suggestion_is_not_supported_by_the_resolver(client):
+    """A 300 receipt with only a 1000 invoice open is offered as a 'partial payment' from the amount alone;
+    the Resolver cannot support that, so the one-click button must ask first."""
+    _cedar_ledger(client, with_two_exact=False)
+
     html = client.get("/web/reconciliation").text
 
     assert "The Resolver does not support this suggestion" in html
-    assert "Apply it anyway?" in html                        # the apply button now asks first
+    assert "Apply it anyway?" in html
+
+
+def test_no_partial_payment_is_suggested_when_two_invoices_fit_exactly(client):
+    """Found by looking at the page: a 300 receipt that fits two 300 invoices exactly was offered as a
+    'partial payment' of an unrelated 1000 invoice. It now offers the two invoices and nothing else."""
+    _cedar_ledger(client, with_two_exact=True)
+
+    html = client.get("/web/reconciliation").text
+
+    assert "Apply to INV-8001" in html and "Apply to INV-8002" in html
+    assert "partial payment toward" not in html and "Apply allocation" not in html
 
 
 def test_the_page_does_not_warn_when_both_agree(client):
