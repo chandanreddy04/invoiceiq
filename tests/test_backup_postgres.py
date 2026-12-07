@@ -164,3 +164,25 @@ def test_a_failed_restore_leaves_postgres_untouched(pg, tmp_path, monkeypatch):
         backup_service.restore_backup(pg, path)
 
     assert all(rows(pg, t) == [] for t in Base.metadata.sorted_tables)         # one transaction: nothing was left behind
+
+
+def test_an_older_postgres_database_can_be_backed_up_and_restored(pg, tmp_path):
+    """The live site's situation: a PostgreSQL created by the previous release, read before upgrading."""
+    from tests.test_backup_service import NEWER_TABLES
+    from scripts.resolver_scenarios import Ledger
+    from scripts.backup_database import _engine
+    Base.metadata.drop_all(pg)
+    Base.metadata.create_all(pg, tables=[t for t in Base.metadata.sorted_tables if t.name not in NEWER_TABLES])
+    db = sessionmaker(bind=pg)()
+    ledger = Ledger(db)
+    ledger.invoice("INV-OLD", ledger.customer("Acme Corporation"), "100.00", items=("Flour",))
+    db.close()
+
+    reader = sessionmaker(bind=_engine(URL))()             # read-only, exactly as the script connects
+    try:
+        path = write(tmp_path, reader)
+    finally:
+        reader.close()
+
+    target = sqlite_engine()
+    assert backup_service.restore_backup(target, path)["invoices"] == 1

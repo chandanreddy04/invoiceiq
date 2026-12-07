@@ -36,7 +36,7 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 
-from sqlalchemy import Boolean, Date, DateTime, LargeBinary, Numeric, Table, func, select, text
+from sqlalchemy import Boolean, Date, DateTime, LargeBinary, Numeric, Table, func, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -96,7 +96,13 @@ def _tables() -> list[Table]:
 # ------------------------------------------------------------------- backup
 def create_backup(db: Session):
     """Returns an open, rewound, file-like object holding the ZIP. The caller
-    reads it and closes it."""
+    reads it and closes it.
+
+    Only tables and columns the database actually HAS are exported, so this
+    can also back up a database that an OLDER version of the app created -
+    the one you most want a copy of, just before upgrading it (see
+    scripts/backup_database.py). Restoring such a file leaves the newer
+    tables empty and newer columns at their defaults."""
     out = tempfile.SpooledTemporaryFile(max_size=_SPOOL_BYTES)
     checksums: dict[str, str] = {}
     counts: dict[str, int] = {}
@@ -105,10 +111,16 @@ def create_backup(db: Session):
         zf.writestr(name, payload)
         checksums[name] = hashlib.sha256(payload).hexdigest()
 
+    inspector = inspect(db.connection())
+    existing = set(inspector.get_table_names())
+
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
         for table in _tables():
+            if table.name not in existing:
+                continue
+            present = {c["name"] for c in inspector.get_columns(table.name)}
             rows = []
-            for row in db.execute(select(table)).mappings():
+            for row in db.execute(select(*[c for c in table.columns if c.name in present])).mappings():
                 record = {}
                 for name, value in row.items():
                     if table.name == DOCUMENT_TABLE and name == "content":

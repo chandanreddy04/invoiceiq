@@ -131,6 +131,9 @@ picking the invoice whose line item contained injected instructions. (One small 
 one run per case: this shows the design leaves a model little room, not that no model could
 ever help.)
 
+The raw per-case results (both model arms, 56 runs, synthetic data only) are in
+`docs/evaluation/resolver_eval_phi35.jsonl`.
+
 **Removed because** nothing in the app used it, it lost to plain code, and ~1,200 lines of
 unused code made the review bigger and invited someone to switch it on. The latest commit that
 still contains it is `0b075d7`: restore with

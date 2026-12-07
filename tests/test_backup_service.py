@@ -247,3 +247,72 @@ def test_the_restore_script_loads_a_backup_into_a_new_database_file(tmp_path):
     again = subprocess.run([sys.executable, str(script), str(backup), "--database-url", f"sqlite:///{target.as_posix()}"],
                            capture_output=True, text=True, timeout=120)
     assert again.returncode == 1 and "not empty" in again.stdout           # a second run refuses to overwrite
+
+
+# ---------------------------------------- backing up a database an OLDER app version created
+NEWER_TABLES = {"stored_documents", "on_account_credits", "credit_applications", "stripe_payments", "stripe_disputes", "resolver_cases"}
+
+
+def older_database(path):
+    """A database as the previous release created it: none of the newer tables."""
+    engine = create_engine(f"sqlite:///{path.as_posix()}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine, tables=[t for t in Base.metadata.sorted_tables if t.name not in NEWER_TABLES])
+    db = sessionmaker(bind=engine)()
+    ledger = Ledger(db)
+    ledger.invoice("INV-OLD", ledger.customer("Acme Corporation"), "100.00", paid=(("40.00", date(2026, 6, 1)),), items=("Flour",))
+    db.close()
+    return engine
+
+
+def test_an_older_database_can_be_backed_up_and_restored_into_the_new_schema(tmp_path):
+    engine = older_database(tmp_path / "old.db")
+    db = sessionmaker(bind=engine)()
+    path = write(tmp_path, db)
+    db.close()
+
+    with zipfile.ZipFile(path) as zf:
+        manifest = json.loads(zf.read("manifest.json"))
+    assert not (NEWER_TABLES & set(manifest["tables"]))
+
+    target = empty_engine()
+    loaded = backup_service.restore_backup(target, path)
+    assert loaded["invoices"] == 1 and loaded["payments"] == 1
+    restored = sessionmaker(bind=target)()
+    assert restored.query(Invoice).one().total == Decimal("100.00")
+    engine.dispose()
+
+
+def test_a_database_missing_a_newer_column_is_still_backed_up(tmp_path):
+    from sqlalchemy import text
+    db, _ = populated()
+    with db.get_bind().begin() as conn:
+        conn.execute(text("ALTER TABLE vendors DROP COLUMN tax_id"))
+    db.expire_all()
+    target = empty_engine()
+    assert backup_service.restore_backup(target, write(tmp_path, db))["vendors"] == 1
+
+
+def run_backup_script(url, out):
+    import subprocess
+    import sys
+    from pathlib import Path
+    script = Path(__file__).resolve().parent.parent / "scripts" / "backup_database.py"
+    return subprocess.run([sys.executable, str(script), "--database-url", url, "--out", str(out)], capture_output=True, text=True, timeout=120)
+
+
+def test_the_backup_script_saves_and_verifies_an_older_database_without_changing_it(tmp_path):
+    older_database(tmp_path / "old.db").dispose()
+    before = (tmp_path / "old.db").read_bytes()
+
+    result = run_backup_script(f"sqlite:///{(tmp_path / 'old.db').as_posix()}", tmp_path)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "written and verified" in result.stdout and "invoices: 1" in result.stdout
+    assert len(list(tmp_path.glob("invoiceiq-backup-*.zip"))) == 1
+    assert (tmp_path / "old.db").read_bytes() == before             # read only
+
+
+def test_the_backup_script_never_prints_the_address_when_it_fails(tmp_path):
+    result = run_backup_script("postgresql://someone:s3cret-password@127.0.0.1:1/nothing", tmp_path)
+    assert result.returncode == 1 and "Could not read that database" in result.stdout
+    assert "s3cret-password" not in result.stdout + result.stderr

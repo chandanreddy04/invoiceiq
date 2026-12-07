@@ -30,3 +30,11 @@ logs/*
 # OS
 .DS_Store
 Thumbs.db
+
+# Database backups hold every record and the login password hashes. This
+# repository is public: they must never be committed.
+invoiceiq-backup-*.zip
+*.dump
+
+# Local QA probe scripts and their results (some record a live deployment).
+data/audit*
