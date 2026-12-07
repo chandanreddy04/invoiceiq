@@ -23,6 +23,7 @@
 <table>
     <tr><th>Date</th><th>Description</th><th>Amount</th><th>Suggested match</th><th>Confidence</th><th></th></tr>
     {% for txn in unmatched %}
+    {% set rc = resolver_cases.get(txn.id) %}
     <tr>
         <td>{{ txn.transaction_date }}</td>
         <td>{{ txn.description }}</td>
@@ -63,6 +64,8 @@
             </ul>
             {% elif txn.match_confidence == "ambiguous" %}
             <span class="confidence">multiple invoices match this amount - review manually</span>
+            {% elif rc %}
+            <span class="confidence">no invoice owes exactly this amount - see the Resolver's reading below</span>
             {% else %}
             <span class="confidence">no invoice on file matches this amount</span>
             {% endif %}
@@ -71,7 +74,8 @@
         <td style="white-space:nowrap;">
             {% if txn.suggested_invoice %}
             <form method="post" action="/web/reconciliation/{{ txn.id }}/confirm" style="display:inline;"><button type="submit" style="font-size:0.85em;">✅ Confirm</button></form>
-            {% elif txn.allocations %}
+            {% elif txn.allocations and not (rc and rc.status == "proposal" and txn.id not in allocation_disagrees) %}
+            {# when the Resolver proposes the very same thing, only its own button is shown (it has the owner limit) #}
             <form method="post" action="/web/reconciliation/{{ txn.id }}/apply-allocation" style="display:inline;"{% if txn.id in allocation_disagrees %} onsubmit="return confirm('The Resolver does not support this suggestion. Apply it anyway?');"{% endif %}><button type="submit" style="font-size:0.85em;">✅ Apply allocation</button></form>
             {% endif %}
             <form method="post" action="/web/reconciliation/{{ txn.id }}/ignore" style="display:inline;"><button type="submit" class="secondary" style="font-size:0.85em;">🚫 Ignore</button></form>
@@ -79,7 +83,6 @@
     </tr>
     <tr>
         <td colspan="6" style="padding-top:0;">
-            {% set rc = resolver_cases.get(txn.id) %}
             {% if rc %}
             <div style="border-left:3px solid {{ '#2e7d32' if rc.status == 'proposal' else '#b26a00' }}; padding:0.25rem 0.6rem; margin-bottom:0.4rem;">
                 <strong>🔎 Resolver: {{ 'proposal' if rc.status == 'proposal' else 'needs your judgement' }}</strong>
@@ -132,7 +135,9 @@
                 {% endif %}
             </div>
             {% endif %}
-            {% if txn.match_confidence == "ambiguous" %}
+            {# The AI note is only for a row nothing else explains: it is told just that no invoice has the
+               amount, so beside the Resolver's reading it contradicted it. #}
+            {% if rc or txn.match_confidence == "ambiguous" %}
             {% elif txn.explanation %}
             <span class="confidence">🧠 {{ txn.explanation }}</span>
             {% else %}

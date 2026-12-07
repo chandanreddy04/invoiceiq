@@ -1208,7 +1208,10 @@ def web_reconciliation_explain(txn_id: int, db: Session = Depends(get_db), curre
     both, since Cash Application only ever runs on transactions
     Reconciliation left with no suggestion of its own."""
     txn = db.query(BankTransaction).filter(BankTransaction.id == txn_id, BankTransaction.organization_id == DEFAULT_ORG_ID).first()
-    if txn is not None and txn.status == "unmatched" and not txn.explanation and txn.match_confidence != "ambiguous":
+    if (
+        txn is not None and txn.status == "unmatched" and not txn.explanation and txn.match_confidence != "ambiguous"
+        and not resolver_case_service.cases_for(db, [txn.id])      # the Resolver has already explained it
+    ):
         if txn.allocations:
             txn.explanation = cash_application_agent.explain_allocation_with_llm(txn, txn.allocations)
         else:
