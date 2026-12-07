@@ -8,7 +8,7 @@ over the earlier Streamlit setup.
 import logging
 
 from fastapi import FastAPI, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.core.config import APP_NAME, APP_ENV, LOG_LEVEL, ensure_runtime_directories
 from app.database.session import init_db, SessionLocal
@@ -16,6 +16,7 @@ from app.api import customers, vendors, invoices
 from app.web import routes as web_routes
 from app.web import public_routes
 from app.security.deps import NotAuthenticated
+from app.security.request_checks import is_cross_site
 
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
@@ -75,6 +76,15 @@ def on_startup() -> None:
         logger.exception("Importing legacy uploads failed - existing files stay on disk, app still starts")
 
     logger.info("%s started (env=%s)", APP_NAME, APP_ENV)
+
+
+@app.middleware("http")
+async def refuse_cross_site_changes(request: Request, call_next):
+    """See app/security/request_checks.is_cross_site()."""
+    if is_cross_site(request):
+        logger.warning("Refused a cross-site %s %s", request.method, request.url.path)
+        return JSONResponse({"detail": "Refused: this request came from another site."}, status_code=403)
+    return await call_next(request)
 
 
 @app.exception_handler(NotAuthenticated)

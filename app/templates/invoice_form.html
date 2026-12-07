@@ -178,7 +178,7 @@ function streamRiskExplanation(invoiceId) {
             {% if invoice.payments %}
             <p class="confidence">
                 {% for p in invoice.payments %}
-                {{ p.amount }} {{ invoice.currency }} via {{ p.method }} on {{ p.paid_date }}{% if p.bank_transaction_id %} (bank reconciliation){% endif %}{% if not loop.last %}<br>{% endif %}
+                {{ p.amount }} {{ invoice.currency }} via {{ p.method }} on {{ p.paid_date }}{% if p.bank_transaction_id %} (bank reconciliation){% endif %}{% if stripe_fees and p.id in stripe_fees %} (Stripe fee {{ stripe_fees[p.id] }}, you receive {{ p.amount - stripe_fees[p.id] }}){% endif %}{% if not loop.last %}<br>{% endif %}
                 {% endfor %}
                 <br>Paid so far: {{ paid_total }} {{ invoice.currency }}
                 {% if remaining_creditable is not none and remaining_creditable > 0 %}

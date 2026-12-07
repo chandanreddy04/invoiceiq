@@ -524,6 +524,40 @@ class CreditApplication(Base):
     credit = relationship("OnAccountCredit", back_populates="applications")
 
 
+class AppliedPassword(Base):
+    """
+    Which value of OWNER_PASSWORD / BOOKKEEPER_PASSWORD was last applied (as a
+    hash). The setting is applied when it CHANGES, not on every start - or a
+    password changed in the app would silently revert at the next restart.
+    """
+    __tablename__ = "applied_passwords"
+
+    id = Column(Integer, primary_key=True)
+    email = Column(String(255), nullable=False, unique=True)
+    applied_hash = Column(String(255), nullable=False)
+    applied_at = Column(DateTime, default=utcnow_naive)
+
+
+class ApiKey(Base):
+    """
+    A key for something that is not a person in a browser to use the JSON API.
+    Only a SHA-256 of the key is stored (the key is long and random, so a fast
+    hash is enough); the key itself is shown once, when created. A key never has
+    owner rights: it can read and write records, not change review status.
+    """
+    __tablename__ = "api_keys"
+
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    name = Column(String(100), nullable=False)
+    prefix = Column(String(16), nullable=False)               # to tell keys apart on screen
+    key_hash = Column(String(64), nullable=False, unique=True)
+    created_by = Column(String(255), nullable=False)
+    created_at = Column(DateTime, default=utcnow_naive)
+    last_used_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)
+
+
 class StripePayment(Base):
     """
     One row per Stripe Checkout session already turned into a Payment.
@@ -545,6 +579,8 @@ class StripePayment(Base):
     payment_intent_id = Column(String(255), nullable=True, index=True)
     # Money taken back since: refunds plus lost disputes (cumulative). Makes a re-delivered event a no-op.
     reversed_amount = Column(Numeric(12, 2), nullable=True, default=0)
+    # What Stripe kept from this payment, in the invoice's currency; None if not known.
+    fee_amount = Column(Numeric(12, 2), nullable=True)
     created_at = Column(DateTime, default=utcnow_naive)
 
 

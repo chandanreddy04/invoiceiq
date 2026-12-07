@@ -12,6 +12,13 @@
 </div>
 {% endif %}
 
+{% if database_expiry %}
+<div class="flash error" role="alert" style="background:#f8d7da;color:#721c24;">
+    <strong>⏳ The database {% if database_expiry.days < 0 %}passed its expiry date {% else %}expires in {{ database_expiry.days }} day{{ '' if database_expiry.days == 1 else 's' }} {% endif %}({{ database_expiry.date }}).</strong>
+    When a free hosted database lapses it is deleted, with every record and uploaded document. Download a backup below, or upgrade the database.
+</div>
+{% endif %}
+
 {% if disputes %}
 <div class="flash error" role="alert" style="background:#f8d7da;color:#721c24;">
     <strong>⚠️ {{ disputes|length }} open card dispute{{ '' if disputes|length == 1 else 's' }}.</strong>

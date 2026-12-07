@@ -40,6 +40,7 @@ from sqlalchemy import Boolean, Date, DateTime, LargeBinary, Numeric, Table, fun
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.core import config
 from app.database.session import Base
 from app.models.models import AuditLog
 from app.utils.time import utcnow_naive
@@ -153,6 +154,18 @@ def last_backup_at(db: Session) -> datetime | None:
     return db.query(func.max(AuditLog.timestamp)).filter(
         AuditLog.entity_type == "system", AuditLog.action == BACKUP_ACTION,
     ).scalar()
+
+
+def expiry_warning(today: date | None = None) -> dict | None:
+    """What to tell the owner if the database is close to (or past) the date it
+    will be deleted. None when no date is configured, it is far off, or the
+    value is not a date."""
+    try:
+        expires = date.fromisoformat(config.DATABASE_EXPIRES_ON.strip())
+    except ValueError:
+        return None
+    days = (expires - (today or utcnow_naive().date())).days
+    return {"date": expires, "days": days} if days <= config.DATABASE_EXPIRY_WARN_DAYS else None
 
 
 def backup_status(db: Session) -> dict:

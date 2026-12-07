@@ -82,6 +82,8 @@ values.
 ## Before using real money
 
 - Repeat the setup with **live** keys only after every check above passes in test mode.
+- Check the invoice page shows "Stripe fee X, you receive Y" after payment A. The fee lookup is built
+  from Stripe's documented objects and has never run against Stripe.
 - The Stripe fee kept on a refunded or disputed charge is **not** modelled (the app records the customer's
   money coming back, not Stripe's fee).
 - A refund of a payment made outside this app is ignored, by design.

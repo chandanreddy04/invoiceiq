@@ -403,3 +403,54 @@ def test_deleting_an_invoice_removes_its_stripe_records_too(db_session, paid_inv
     payment_service.record_dispute_opened(db_session, dispute())
     invoice_service.delete_invoice(db_session, paid_invoice)
     assert db_session.query(StripePayment).count() == 0 and db_session.query(StripeDispute).count() == 0
+
+
+# --- Stripe's fee (built from Stripe's documented objects; not verified against real Stripe) ----
+
+def intent_with(fee=320, currency="usd"):
+    return {"latest_charge": {"balance_transaction": {"fee": fee, "currency": currency}}}
+
+
+@pytest.fixture
+def stripe_fee_api(monkeypatch):
+    monkeypatch.setattr(payment_service, "STRIPE_SECRET_KEY", "sk_test_fake")
+    calls = []
+    answer = {"value": intent_with()}
+
+    def retrieve(pi, **kwargs):
+        calls.append((pi, kwargs.get("expand")))
+        if isinstance(answer["value"], Exception):
+            raise answer["value"]
+        return answer["value"]
+    monkeypatch.setattr(stripe.PaymentIntent, "retrieve", staticmethod(retrieve))
+    return answer, calls
+
+
+def test_the_fee_is_recorded_with_the_payment(db_session, outgoing, stripe_fee_api):
+    answer, calls = stripe_fee_api
+    payment_service.record_checkout_payment(db_session, paid_session(outgoing))
+    assert db_session.query(StripePayment).one().fee_amount == Decimal("3.20")
+    assert calls == [("pi_1", ["latest_charge.balance_transaction"])]
+    pay = db_session.query(Payment).one()
+    assert pay.amount == Decimal("100.00")                                   # the customer paid the full amount
+    assert payment_service.fees_by_payment(db_session, outgoing.id) == {pay.id: Decimal("3.20")}
+
+
+@pytest.mark.parametrize("response", [
+    RuntimeError("stripe is down"), intent_with(currency="eur"), {"latest_charge": None},
+    {"latest_charge": {"balance_transaction": "txn_not_expanded"}},
+])
+def test_a_fee_that_cannot_be_read_never_costs_the_payment(db_session, outgoing, stripe_fee_api, response):
+    answer, _ = stripe_fee_api
+    answer["value"] = response
+    assert payment_service.record_checkout_payment(db_session, paid_session(outgoing)) == "recorded"
+    assert db_session.query(StripePayment).one().fee_amount is None
+    db_session.refresh(outgoing)
+    assert outgoing.payment_status == PaymentStatus.paid
+
+
+def test_no_fee_lookup_without_a_stripe_key(db_session, outgoing, monkeypatch):
+    monkeypatch.setattr(payment_service, "STRIPE_SECRET_KEY", "")
+    monkeypatch.setattr(stripe.PaymentIntent, "retrieve", staticmethod(lambda *a, **k: pytest.fail("must not call Stripe")))
+    payment_service.record_checkout_payment(db_session, paid_session(outgoing))
+    assert db_session.query(StripePayment).one().fee_amount is None

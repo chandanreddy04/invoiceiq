@@ -25,6 +25,15 @@ from app.models import models  # noqa: F401  (registers models with Base)
 from app.models.models import Organization, Vendor, Customer
 
 
+@pytest.fixture(autouse=True)
+def _fresh_login_throttle():
+    """The login throttle is process-wide; one test's wrong passwords must not lock out another's."""
+    from app.security.throttle import login_throttle
+    login_throttle.reset()
+    yield
+    login_throttle.reset()
+
+
 @pytest.fixture
 def db_session():
     engine = create_engine(

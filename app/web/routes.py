@@ -32,17 +32,19 @@ from app.database.session import get_db
 from app.models.models import (
     Invoice, Customer, Vendor, InvoiceDirection, PaymentStatus, InvoiceStatus,
     FraudFlag, AgentLog, Communication, ApprovalRequest, User, AuditLog, CreditNote, BankTransaction,
-    SuggestedAllocation, UserRole, OnAccountCredit,
+    SuggestedAllocation, UserRole, OnAccountCredit, ApiKey,
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
-from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service, payment_service
+from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service, payment_service, user_service, api_key_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services.validation_service import InvoiceValidationError
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
 from app.tools import invoice_tools
 from app.security.auth import verify_password, create_session_token
 from app.security import accounts
+from app.security.request_checks import client_address, safe_next
+from app.security.throttle import login_throttle
 from app.security.deps import require_login, require_owner, get_current_user, SESSION_COOKIE_NAME
 
 router = APIRouter(prefix="/web", tags=["web"])
@@ -162,7 +164,7 @@ def _audit(db: Session, entity_type: str, entity_id: int, action: str, performed
 @router.get("/login", response_class=HTMLResponse)
 def web_login_form(request: Request, next: str = "/web/dashboard", db: Session = Depends(get_db)):
     if get_current_user(request, db) is not None:
-        return RedirectResponse(next, status_code=303)
+        return RedirectResponse(safe_next(next), status_code=303)
     return templates.TemplateResponse("login.html", {"request": request, "next": next, "show_demo_hint": config.APP_ENV != "production"})
 
 
@@ -171,14 +173,36 @@ def web_login_submit(
     request: Request, email: str = Form(...), password: str = Form(...),
     next: str = Form("/web/dashboard"), db: Session = Depends(get_db),
 ):
+    next = safe_next(next)
+    source = client_address(request)
+
+    def refused(message: str, status: int):
+        return templates.TemplateResponse(
+            "login.html", {"request": request, "next": next, "error": message}, status_code=status
+        )
+
+    wait = login_throttle.retry_after(email, source)
+    if wait:
+        # Checked BEFORE the password, so guesses made while locked out learn nothing.
+        return refused(f"Too many failed attempts. Try again in {max(1, round(wait / 60))} minute(s).", 429)
     user = db.query(User).filter(User.email == email).first()
     if user is None or not verify_password(password, user.password_hash):
-        return templates.TemplateResponse(
-            "login.html", {"request": request, "next": next, "error": "Invalid email or password."}, status_code=401
-        )
+        login_throttle.record_failure(email, source)
+        if login_throttle.retry_after(email, source):
+            _audit(db, "user", user.id if user else 0, "login_locked", email[:255], {"source": source[:100]})
+        return refused("Invalid email or password.", 401)
+    login_throttle.record_success(email, source)
     resp = RedirectResponse(next, status_code=303)
-    resp.set_cookie(SESSION_COOKIE_NAME, create_session_token(user.id), httponly=True, samesite="lax")
+    _set_session_cookie(resp, user)
     return resp
+
+
+def _set_session_cookie(resp, user: User) -> None:
+    resp.set_cookie(
+        SESSION_COOKIE_NAME, create_session_token(user.id, user.password_hash),
+        httponly=True, samesite="lax",
+        secure=config.APP_ENV == "production",      # never sent over plain http on a deployment
+    )
 
 
 @router.get("/logout")
@@ -188,6 +212,127 @@ def web_logout():
     return resp
 
 
+# --- Accounts, users and API keys ----------------------------------------
+
+# Fixed sentences for fixed codes: the query string can never put text on the page.
+_ACCOUNT_NOTICES = {
+    "changed": ("success", "Your password was changed. Any other session signed in with the old one has ended."),
+    "wrong_current": ("error", "Your current password was not right."),
+    "mismatch": ("error", "The two new passwords do not match."),
+    "too_short": ("error", f"Use at least {accounts.MIN_PASSWORD_LENGTH} characters."),
+    "published": ("error", "That password is published in the project's code. Choose another."),
+    "bad_email": ("error", "That is not an email address."),
+    "bad_role": ("error", "Unknown role."),
+    "email_taken": ("error", "There is already a user with that email."),
+    "self": ("error", "You cannot remove yourself."),
+    "last_owner": ("error", "There must always be at least one owner."),
+    "user_added": ("success", "User added."),
+    "password_reset": ("success", "Password set. Their other sessions have ended."),
+    "user_removed": ("success", "User removed, along with any API keys they created."),
+    "key_revoked": ("success", "Key revoked. It stops working immediately."),
+}
+
+
+@router.get("/account", response_class=HTMLResponse)
+def web_account(request: Request, msg: str = "", current_user: User = Depends(require_login)):
+    return templates.TemplateResponse("account.html", {
+        "request": request, "current_user": current_user, "notice": _ACCOUNT_NOTICES.get(msg),
+        "min_length": accounts.MIN_PASSWORD_LENGTH,
+    })
+
+
+@router.post("/account/password")
+def web_change_password(
+    current: str = Form(...), new: str = Form(...), confirm: str = Form(...),
+    db: Session = Depends(get_db), current_user: User = Depends(require_login),
+):
+    try:
+        user_service.change_own_password(db, current_user, current, new, confirm)
+    except user_service.UserError as e:
+        return RedirectResponse(f"/web/account?msg={e.code}", status_code=303)
+    _audit(db, "user", current_user.id, "password_changed", current_user.email)
+    resp = RedirectResponse("/web/account?msg=changed", status_code=303)
+    _set_session_cookie(resp, current_user)          # their own session carries on; every other one has ended
+    return resp
+
+
+def _users_page(request: Request, db: Session, current_user: User, msg: str = "", new_key: str | None = None):
+    return templates.TemplateResponse("users.html", {
+        "request": request, "current_user": current_user, "notice": _ACCOUNT_NOTICES.get(msg), "new_key": new_key,
+        "users": db.query(User).filter(User.organization_id == current_user.organization_id).order_by(User.email).all(),
+        "keys": api_key_service.list_keys(db, current_user.organization_id), "min_length": accounts.MIN_PASSWORD_LENGTH,
+    })
+
+
+def _own_org_user(db: Session, user_id: int, current_user: User) -> User:
+    target = db.get(User, user_id)
+    if target is None or target.organization_id != current_user.organization_id:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return target
+
+
+@router.get("/users", response_class=HTMLResponse)
+def web_users(request: Request, msg: str = "", db: Session = Depends(get_db), current_user: User = Depends(require_owner)):
+    return _users_page(request, db, current_user, msg)
+
+
+@router.post("/users")
+def web_add_user(
+    email: str = Form(...), role: str = Form(...), password: str = Form(...),
+    db: Session = Depends(get_db), current_user: User = Depends(require_owner),
+):
+    try:
+        user = user_service.create_user(db, current_user.organization_id, email, role, password)
+    except user_service.UserError as e:
+        return RedirectResponse(f"/web/users?msg={e.code}", status_code=303)
+    _audit(db, "user", user.id, "create", current_user.email, {"email": user.email, "role": user.role.value})
+    return RedirectResponse("/web/users?msg=user_added", status_code=303)
+
+
+@router.post("/users/{user_id}/password")
+def web_reset_user_password(user_id: int, password: str = Form(...), db: Session = Depends(get_db), current_user: User = Depends(require_owner)):
+    target = _own_org_user(db, user_id, current_user)
+    try:
+        user_service.reset_password(db, target, password)
+    except user_service.UserError as e:
+        return RedirectResponse(f"/web/users?msg={e.code}", status_code=303)
+    _audit(db, "user", target.id, "password_reset", current_user.email)
+    resp = RedirectResponse("/web/users?msg=password_reset", status_code=303)
+    if target.id == current_user.id:
+        _set_session_cookie(resp, target)
+    return resp
+
+
+@router.post("/users/{user_id}/delete")
+def web_delete_user(user_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_owner)):
+    target = _own_org_user(db, user_id, current_user)
+    email = target.email
+    try:
+        user_service.delete_user(db, current_user, target)
+    except user_service.UserError as e:
+        return RedirectResponse(f"/web/users?msg={e.code}", status_code=303)
+    _audit(db, "user", user_id, "delete", current_user.email, {"email": email})
+    return RedirectResponse("/web/users?msg=user_removed", status_code=303)
+
+
+@router.post("/api-keys", response_class=HTMLResponse)
+def web_create_api_key(request: Request, name: str = Form(...), db: Session = Depends(get_db), current_user: User = Depends(require_owner)):
+    row, secret = api_key_service.create_key(db, current_user.organization_id, name, current_user.email)
+    _audit(db, "api_key", row.id, "create", current_user.email, {"name": row.name})
+    # Rendered directly, never redirected: the key must not end up in an address or a log.
+    return _users_page(request, db, current_user, new_key=secret)
+
+
+@router.post("/api-keys/{key_id}/revoke")
+def web_revoke_api_key(key_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_owner)):
+    row = db.get(ApiKey, key_id)
+    if row is None or row.organization_id != current_user.organization_id:
+        raise HTTPException(status_code=404, detail="Key not found.")
+    api_key_service.revoke(db, row)
+    _audit(db, "api_key", key_id, "revoke", current_user.email)
+    return RedirectResponse("/web/users?msg=key_revoked", status_code=303)
+
+
 # --- Dashboard -----------------------------------------------------------
 
 @router.get("/dashboard", response_class=HTMLResponse)
@@ -195,12 +340,13 @@ def web_dashboard(request: Request, db: Session = Depends(get_db), current_user:
     stats = invoice_tools.get_dashboard_stats(db, DEFAULT_ORG_ID)
     is_owner = current_user.role == UserRole.owner
     backup = backup_service.backup_status(db) if is_owner else None
+    expiry = backup_service.expiry_warning() if is_owner else None
     disputes = payment_service.open_disputes(db) if is_owner else []
     # Only on a production deployment: locally the published demo passwords are the point.
     published = accounts.accounts_using_published_password(db) if is_owner and config.APP_ENV == "production" else []
     return templates.TemplateResponse("dashboard.html", {
         "request": request, "stats": stats, "backup": backup, "disputes": disputes, "current_user": current_user,
-        "published_password_accounts": published,
+        "published_password_accounts": published, "database_expiry": expiry,
     })
 
 
@@ -676,11 +822,12 @@ def web_view_invoice(invoice_id: int, request: Request, credit: str = "", db: Se
     remaining_creditable = credit_note_service.remaining_creditable(db, invoice) if invoice else None
     paid_total = credit_note_service.total_paid(db, invoice_id) if invoice else None
     usable_credits = on_account_service.available_for_invoice(db, invoice) if remaining_creditable else []
+    stripe_fees = payment_service.fees_by_payment(db, invoice_id)
     return templates.TemplateResponse(
         "invoice_form.html",
         {
             "request": request, "invoice": invoice, "vendors": vendors, "customers": customers,
-            "usable_credits": usable_credits, "credit_notice": _CREDIT_NOTICES.get(credit),
+            "usable_credits": usable_credits, "stripe_fees": stripe_fees, "credit_notice": _CREDIT_NOTICES.get(credit),
             "values": {}, "line_items": None, "extraction": None,
             "form_action": f"/web/invoices/{invoice_id}", "fraud_flag": fraud_flag, "comms": comms,
             "credit_notes": credit_notes, "remaining_creditable": remaining_creditable, "paid_total": paid_total,

@@ -39,6 +39,9 @@ services:
         sync: false
       - key: BOOKKEEPER_PASSWORD
         sync: false
+      # The free database's expiry date (YYYY-MM-DD) so the owner is warned ahead of it.
+      - key: DATABASE_EXPIRES_ON
+        sync: false
       - key: APP_ENV
         value: production
       - key: LOG_LEVEL

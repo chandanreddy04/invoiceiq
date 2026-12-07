@@ -2429,3 +2429,156 @@ def test_the_demo_credentials_hint_is_hidden_in_production(client, monkeypatch):
     assert "Demo credentials" in client.get("/web/login").text
     monkeypatch.setattr(config, "APP_ENV", "production")
     assert "Demo credentials" not in client.get("/web/login").text
+
+
+# --- Login hardening ---------------------------------------------------------------
+
+def test_repeated_wrong_passwords_are_throttled_even_when_the_right_one_follows(client, monkeypatch):
+    from app.core import config
+    from app.models.models import AuditLog
+    monkeypatch.setattr(config, "LOGIN_MAX_FAILURES_PER_SOURCE", 3)
+    client.auto_login = False
+    for _ in range(3):
+        assert _login(client, OWNER_EMAIL, "wrong").status_code == 401
+
+    locked = _login(client, OWNER_EMAIL, OWNER_PASSWORD)           # correct password, still refused while locked
+
+    assert locked.status_code == 429 and "Too many failed attempts" in locked.text
+    db = client.session_factory()
+    assert db.query(AuditLog).filter(AuditLog.action == "login_locked").count() == 1
+    db.close()
+
+
+def test_the_login_page_will_not_send_you_to_another_website(client):
+    client.auto_login = False
+    resp = client.post("/web/login", data={"email": OWNER_EMAIL, "password": OWNER_PASSWORD, "next": "https://evil.example/steal"}, follow_redirects=False)
+    assert resp.status_code == 303 and resp.headers["location"] == "/web/dashboard"
+
+
+def test_the_session_cookie_is_marked_secure_in_production_only(client, monkeypatch):
+    from app.core import config
+    client.auto_login = False
+    monkeypatch.setattr(config, "APP_ENV", "development")
+    assert "secure" not in _login(client, OWNER_EMAIL, OWNER_PASSWORD).headers["set-cookie"].lower()
+    client.cookies.clear()
+    monkeypatch.setattr(config, "APP_ENV", "production")
+    cookie = _login(client, OWNER_EMAIL, OWNER_PASSWORD).headers["set-cookie"].lower()
+    assert "secure" in cookie and "httponly" in cookie and "samesite=lax" in cookie
+
+
+def test_a_form_posted_from_another_site_changes_nothing(client):
+    from app.models.models import Invoice
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    created = _incoming(client, "CSRF-1", 10)
+    forged = client.post(f"/web/invoices/{created['id']}/delete", headers={"origin": "https://evil.example"}, follow_redirects=False)
+    assert forged.status_code == 403
+    db = client.session_factory()
+    assert db.get(Invoice, created["id"]) is not None
+    db.close()
+    ok = client.post(f"/web/invoices/{created['id']}/delete", headers={"origin": "http://testserver"}, follow_redirects=False)
+    assert ok.status_code == 303
+
+
+# --- Account, users and API keys ------------------------------------------------------
+
+def _other_browser(client):
+    """A second, separate browser on the same app."""
+    return TestClient(app)
+
+
+def test_changing_your_password_keeps_you_signed_in_and_ends_other_sessions(client):
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    other = _other_browser(client)
+    _login(other, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert other.get("/web/dashboard", follow_redirects=False).status_code == 200
+
+    resp = client.post("/web/account/password", data={"current": BOOKKEEPER_PASSWORD, "new": "my-brand-new-password", "confirm": "my-brand-new-password"}, follow_redirects=False)
+
+    assert resp.headers["location"].endswith("msg=changed")
+    assert client.get("/web/dashboard", follow_redirects=False).status_code == 200       # this browser carries on
+    assert other.get("/web/dashboard", follow_redirects=False).status_code == 303        # the other one is signed out
+    assert "password was changed" in client.get("/web/account?msg=changed").text
+    other.cookies.clear()
+    assert _login(other, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD).status_code == 401
+
+
+def test_only_the_owner_sees_and_uses_user_management(client):
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert client.get("/web/users").status_code == 403
+    assert client.post("/web/users", data={"email": "x@y.example", "role": "owner", "password": "a-good-long-password"}).status_code == 403
+    assert client.post("/web/api-keys", data={"name": "x"}).status_code == 403
+    assert 'href="/web/users"' not in client.get("/web/dashboard").text
+
+
+def test_the_owner_adds_a_user_who_can_then_sign_in_and_removes_them(client):
+    from app.models.models import AuditLog
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    client.post("/web/users", data={"email": "temp@y.example", "role": "bookkeeper", "password": "a-good-long-password"})
+    other = _other_browser(client)
+    assert _login(other, "temp@y.example", "a-good-long-password").status_code == 303
+    db = client.session_factory()
+    uid = db.query(User).filter(User.email == "temp@y.example").one().id
+    db.close()
+
+    client.post(f"/web/users/{uid}/delete")
+
+    assert other.get("/web/dashboard", follow_redirects=False).status_code == 303
+    db = client.session_factory()
+    assert {r.action for r in db.query(AuditLog).filter(AuditLog.entity_type == "user", AuditLog.entity_id == uid)} == {"create", "delete"}
+    db.close()
+
+
+def test_an_api_key_is_shown_once_works_for_the_api_and_stops_when_revoked(client):
+    import re
+    from app.models.models import ApiKey, AuditLog
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    page = client.post("/web/api-keys", data={"name": "accounting sync"})
+    key = re.search(r"(iq_[A-Za-z0-9_\-]{30,})", page.text).group(1)
+    assert key not in client.get("/web/users").text                      # never shown again
+
+    script = _other_browser(client)                                      # no cookies at all
+    auth = {"Authorization": f"Bearer {key}"}
+    created = script.post("/invoices", json={**_NEW_INVOICE, "invoice_number": "BY-KEY"}, headers=auth)
+    assert created.status_code == 201
+    invoice_id = created.json()["id"]
+    assert script.get("/invoices", headers=auth).status_code == 200
+    # a key is never an owner, and the web pages do not accept keys at all
+    assert script.put(f"/invoices/{invoice_id}", json={"invoice_status": "approved"}, headers=auth).status_code == 403
+    assert script.get("/web/dashboard", headers=auth, follow_redirects=False).status_code == 303
+    db = client.session_factory()
+    assert db.query(AuditLog).filter(AuditLog.performed_by == "api-key:accounting sync").count() == 1
+    key_id = db.query(ApiKey).one().id
+    db.close()
+
+    client.post(f"/web/api-keys/{key_id}/revoke")
+    assert script.get("/invoices", headers=auth).status_code == 401
+
+
+def test_a_bad_key_is_refused_even_with_a_valid_session(client):
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    assert client.get("/invoices", headers={"Authorization": "Bearer iq_not-a-real-key"}).status_code == 401
+
+
+# --- Database expiry reminder ------------------------------------------------------
+
+@pytest.mark.parametrize("days,expected", [(3, "expires in 3 days"), (1, "expires in 1 day "), (-2, "passed its expiry date"), (60, None)])
+def test_the_owner_is_warned_before_the_database_expires(client, monkeypatch, days, expected):
+    from datetime import timedelta
+    from app.core import config
+    from app.utils.time import utcnow_naive
+    monkeypatch.setattr(config, "DATABASE_EXPIRES_ON", (utcnow_naive().date() + timedelta(days=days)).isoformat())
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    page = client.get("/web/dashboard").text
+    assert (expected in page) if expected else ("database expires" not in page.lower())
+
+
+def test_no_date_or_a_bad_date_shows_nothing_and_bookkeepers_never_see_it(client, monkeypatch):
+    from app.core import config
+    from app.utils.time import utcnow_naive
+    _login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    for value in ("", "next month"):
+        monkeypatch.setattr(config, "DATABASE_EXPIRES_ON", value)
+        assert "expiry date" not in client.get("/web/dashboard").text
+    monkeypatch.setattr(config, "DATABASE_EXPIRES_ON", utcnow_naive().date().isoformat())
+    _login(client, BOOKKEEPER_EMAIL, BOOKKEEPER_PASSWORD)
+    assert "The database expires" not in client.get("/web/dashboard").text
