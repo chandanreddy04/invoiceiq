@@ -316,3 +316,45 @@ def test_the_backup_script_never_prints_the_address_when_it_fails(tmp_path):
     result = run_backup_script("postgresql://someone:s3cret-password@127.0.0.1:1/nothing", tmp_path)
     assert result.returncode == 1 and "Could not read that database" in result.stdout
     assert "s3cret-password" not in result.stdout + result.stderr
+
+
+# ------------------------------------------------- what goes wrong when pasting an address
+SECRET = "s3cret-pw"
+
+
+@pytest.mark.parametrize("entered,expected", [
+    ("", "paste probably did not go in"),
+    ("\x16", "paste probably did not go in"),                       # what Ctrl+V sends to a hidden Windows prompt
+    (f"PGPASSWORD={SECRET} psql -h dpg-x.oregon-postgres.render.com -U u db", "PSQL Command"),
+    (f"psql postgresql://u:{SECRET}@h.example/db", "PSQL Command"),
+    ("my database password is " + SECRET, "should start with postgresql://"),
+    ("postgresql://justahost/db", "no user-and-password part"),
+    (f"postgresql://u:{SECRET}@dpg-abc123-a/db", "Internal Database URL"),
+])
+def test_a_wrong_paste_is_explained_without_repeating_it(entered, expected):
+    from scripts.backup_database import address_problem, clean
+    message = address_problem(clean(entered))
+    assert expected in message and SECRET not in message
+
+
+@pytest.mark.parametrize("entered", [
+    f"postgresql://u:{SECRET}@dpg-abc-a.oregon-postgres.render.com/db",
+    f'  "postgres://u:{SECRET}@host.example.com:5432/db?sslmode=require"  \r\n',
+    "sqlite:///./data/invoiceiq.db",
+])
+def test_a_real_address_is_accepted_even_with_quotes_or_a_newline_around_it(entered):
+    from scripts.backup_database import address_problem, clean
+    assert address_problem(clean(entered)) is None
+
+
+def test_reading_from_the_clipboard_backs_up_without_ever_showing_the_address(tmp_path, monkeypatch, capsys):
+    from scripts import backup_database
+    older_database(tmp_path / "old.db").dispose()
+    url = f"sqlite:///{(tmp_path / 'old.db').as_posix()}"
+    monkeypatch.setattr(backup_database, "read_clipboard", lambda: f"  {url}\r\n")
+    monkeypatch.setattr("sys.argv", ["backup_database.py", "--from-clipboard", "--out", str(tmp_path)])
+
+    assert backup_database.main() == 0
+
+    shown = capsys.readouterr().out
+    assert "written and verified" in shown and "old.db" not in shown

@@ -3,11 +3,14 @@ Back up an InvoiceIQ database from your own computer - including one still
 running an OLDER version of the app, which has no backup button. Use it just
 before upgrading a live site.
 
-    ./.venv/Scripts/python.exe scripts/backup_database.py
+    ./.venv/Scripts/python.exe scripts/backup_database.py --from-clipboard
 
-It asks for the database address and does not show what you type or paste
-(for Render: your database's "External Database URL"), so the password is not
-left on screen or in your shell history. It only READS the database. The file
+Copy the address first (for Render: your database's "External Database URL"),
+then run that. Nothing needs pasting and the address is never shown. Without
+the flag it asks for the address and does not show what you type or paste
+- but on Windows Ctrl+V often does not paste into a hidden prompt (use
+right-click, or the flag above). Either way the password is not left on screen
+or in your shell history. It only READS the database. The file
 goes to your home folder, and before reporting success it is restored into a
 temporary local database and checked.
 
@@ -24,6 +27,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import sys
 import tempfile
 import zipfile
@@ -50,6 +54,42 @@ def _engine(url: str):
     return engine
 
 
+def clean(text: str) -> str:
+    """What was copied or typed, without the things that sneak in around it."""
+    text = "".join(c for c in (text or "") if c.isprintable()).strip()
+    return text.strip("\"'").strip()
+
+
+def address_problem(url: str) -> str | None:
+    """Why this cannot be a database address, in words that never repeat it (it holds a password)."""
+    if len(url) < 8:
+        return ("Nothing usable arrived - the paste probably did not go in (on Windows, Ctrl+V often does not work\n"
+                "at a hidden prompt). Copy the address again and run with --from-clipboard instead.")
+    if url.lower().startswith(("psql", "pgpassword")):
+        return 'That is the "PSQL Command". Copy the "External Database URL" instead - it starts with postgresql://'
+    if not re.match(r"^(postgres(ql)?(\+\w+)?|sqlite)://", url):
+        return f"That is not a database address: it should start with postgresql:// (what arrived is {len(url)} characters long)."
+    if url.startswith("postgres"):
+        if "@" not in url:
+            return "The address has no user-and-password part. Copy the whole External Database URL."
+        host = url.rsplit("@", 1)[1].split("/")[0].split(":")[0]
+        if host.startswith("dpg-") and "." not in host:
+            return 'That is the "Internal Database URL", which only works inside Render. Copy the "External Database URL".'
+    return None
+
+
+def read_clipboard() -> str:
+    import tkinter
+    root = tkinter.Tk()
+    root.withdraw()
+    try:
+        return root.clipboard_get()
+    except tkinter.TclError:
+        return ""
+    finally:
+        root.destroy()
+
+
 def verify(path: Path) -> dict[str, int]:
     """Restore into a throwaway database: the proof that the file is usable."""
     with tempfile.TemporaryDirectory() as folder:
@@ -70,12 +110,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--database-url", default=os.getenv("BACKUP_DATABASE_URL"),
                         help="skip the prompt (avoid: it puts the password in your shell history)")
+    parser.add_argument("--from-clipboard", action="store_true", help="read the address you just copied")
     parser.add_argument("--out", type=Path, default=Path.home(), help="folder for the backup file")
     args = parser.parse_args()
 
-    url = args.database_url or getpass.getpass("Database address (hidden as you paste it), then Enter: ").strip()
-    if not url:
-        print("No address given.")
+    if args.from_clipboard:
+        url = read_clipboard()
+    else:
+        url = args.database_url or getpass.getpass("Database address (hidden as you paste it), then Enter: ")
+    url = clean(url)
+    if problem := address_problem(url):
+        print(problem)
         return 1
 
     try:
