@@ -80,14 +80,13 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 # free-tier production model - fast, and this app's structured-output
 # calls don't need the larger 120b variant's extra capacity.
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
-# gpt-oss-20b is text-only. qwen/qwen3.6-27b is Groq's current vision-
-# capable model (confirmed against console.groq.com/docs/models, Aug
-# 2026) - but it's listed there as a PREVIEW model, the exact same
-# status llama-3.3-70b-versatile had right before it was pulled from
-# Groq's lineup and broke GROQ_MODEL above without warning. Same risk
-# here, same fix: overridable via env var so a future deprecation is a
-# one-line config change, not a code change.
-GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.6-27b")
+# gpt-oss-20b is text-only, so reading a scan or photo needs a second model.
+# Groq retires models without warning: qwen/qwen3.6-27b, the default here
+# until 2026-12-09, had started answering 404, so every scan failed while
+# text uploads and /health looked fine. If scans stop working, list the
+# models that accept images (GET https://api.groq.com/openai/v1/models) and
+# set GROQ_VISION_MODEL - no code change needed.
+GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-only-insecure-default-change-in-env")
 
