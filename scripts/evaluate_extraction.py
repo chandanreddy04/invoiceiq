@@ -5,6 +5,11 @@ functions the app uses on an upload, against the test set in extraction_cases.py
     .\\.venv\\Scripts\\python.exe scripts\\evaluate_extraction.py              # everything (slow: local AI)
     .\\.venv\\Scripts\\python.exe scripts\\evaluate_extraction.py --kind text
     .\\.venv\\Scripts\\python.exe scripts\\evaluate_extraction.py --report     # re-print saved results
+    .\\.venv\\Scripts\\python.exe scripts\\evaluate_extraction.py --live-models # the live site's hosted models
+
+--live-models reads your Groq API key from the clipboard (copy it first; it is never shown or saved)
+and runs the same invoices through the hosted models the deployed app uses. It spends the same
+free allowance as the live site. Without it, the local Ollama models are measured.
 
 Results are saved after every invoice to logs/extraction_eval_<model>.json, so an
 interrupted run resumes where it stopped (use --fresh to start over).
@@ -15,6 +20,7 @@ read from the page add up to what the invoice actually charges.
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -22,6 +28,32 @@ from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _key_from_clipboard() -> str:
+    import tkinter
+    root = tkinter.Tk()
+    root.withdraw()
+    try:
+        return root.clipboard_get().strip().strip("\"'")
+    except tkinter.TclError:
+        return ""
+    finally:
+        root.destroy()
+
+
+# Must happen before the app is imported: it reads the key once, at import time.
+if __name__ == "__main__" and "--live-models" in sys.argv and "--report" not in sys.argv:
+    _key = _key_from_clipboard()
+    if not _key.startswith("gsk_") or any(c.isspace() for c in _key):
+        print("The clipboard does not hold a Groq API key (it starts with gsk_). Nothing was run.\n"
+              "Copy the key, then run the command with the Run button - copying the command replaces the key.")
+        raise SystemExit(1)
+    os.environ["GROQ_API_KEY"] = _key
+elif __name__ == "__main__" and "--live-models" in sys.argv:
+    os.environ["GROQ_API_KEY"] = "report-only"      # just to pick the hosted model's results file
+
+import httpx
 
 from app.services import extraction_service, llm_extraction_service
 from app.services.llm_client import MODEL_NAME, VISION_MODEL_NAME, LLMUnavailableError
@@ -63,18 +95,46 @@ def score(case: extraction_cases.Case, read: dict | None) -> dict:
     }
 
 
-def read_invoice(case: extraction_cases.Case) -> dict | None:
-    """Exactly the app's upload path: PDF text, or a page picture when there is no text."""
+class ServiceProblem(Exception):
+    """The AI service would not take the request - says nothing about how well it reads."""
+
+
+MAX_TRIES = 6
+MAX_WAIT_SECONDS = 120
+
+
+def read_invoice(case: extraction_cases.Case) -> tuple[dict | None, str | None, float]:
+    """Exactly the app's upload path: PDF text, or a page picture when there is no text.
+    Returns (answer or None, why there is none, seconds the answering call took). A busy or
+    rate-limited service is waited for, never scored as a wrong reading."""
     pdf = extraction_cases.render(case)
-    try:
-        if case.scanned:
-            result = llm_extraction_service.extract_invoice_from_image(extraction_cases.page_image(pdf))
-        else:
-            text = extraction_service.extract_text_from_pdf(pdf)
-            result = llm_extraction_service.extract_invoice_with_llm(text)
-    except LLMUnavailableError:
-        return None
-    return result.model_dump()
+    for _ in range(MAX_TRIES):
+        start = time.monotonic()
+        try:
+            if case.scanned:
+                result = llm_extraction_service.extract_invoice_from_image(extraction_cases.page_image(pdf))
+            else:
+                result = llm_extraction_service.extract_invoice_with_llm(extraction_service.extract_text_from_pdf(pdf))
+            return result.model_dump(), None, time.monotonic() - start
+        except LLMUnavailableError as e:
+            cause = e.__cause__
+            response = getattr(cause, "response", None)
+            status = getattr(response, "status_code", None) or getattr(cause, "status_code", None)
+            if status in (401, 403):
+                raise ServiceProblem("the service refused the key")
+            busy = status == 429 or (status or 0) >= 500 or isinstance(cause, (httpx.TransportError, ConnectionError))
+            if not busy:
+                why = f"service error {status}" if status and status > 0 else "reply was not usable"
+                return None, why, time.monotonic() - start
+            try:
+                wait = float(response.headers.get("retry-after"))
+            except (AttributeError, TypeError, ValueError):
+                wait = 20.0
+            if wait > MAX_WAIT_SECONDS:
+                raise ServiceProblem(f"the usage limit is reached for about {wait / 60:.0f} minutes")
+            print(f"    service busy, waiting {wait:.0f}s...", flush=True)
+            time.sleep(wait + 1)
+    raise ServiceProblem("the service stayed busy")
 
 
 def report(results: dict) -> str:
@@ -106,6 +166,7 @@ def main() -> int:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--report", action="store_true", help="only print what is already saved")
+    parser.add_argument("--live-models", action="store_true", help="measure the deployed app's hosted models")
     args = parser.parse_args()
 
     path = ROOT / "logs" / f"extraction_eval_{re.sub(r'[^a-z0-9.]+', '-', MODEL_NAME.lower())}.json"
@@ -117,17 +178,19 @@ def main() -> int:
         for number, case in enumerate(cases[: args.limit], 1):
             if case.name in results:
                 continue
-            start = time.monotonic()
-            read = read_invoice(case)
-            seconds = time.monotonic() - start
+            try:
+                read, why, seconds = read_invoice(case)
+            except ServiceProblem as e:
+                print(f"\nStopped: {e}. {len(results)} invoice(s) are saved; run the same command again to continue.")
+                break
             result = score(case, read)
             results[case.name] = {"scanned": case.scanned, "layout": case.layout, "seconds": round(seconds, 1),
-                                  "score": result, "read": read, "expected_total": str(case.total)}
+                                  "score": result, "read": read, "why_no_reply": why, "expected_total": str(case.total)}
             path.parent.mkdir(exist_ok=True)
             path.write_text(json.dumps(results, indent=1), encoding="utf-8")
             wrong = [f for f, ok in result.items() if not ok]
-            print(f"[{number}/{len(cases)}] {case.name:<20}{seconds:5.0f}s  {'all right' if not wrong else 'wrong: ' + ', '.join(wrong)}",
-                  flush=True)
+            note = why if why else "all right" if not wrong else "wrong: " + ", ".join(wrong)
+            print(f"[{number}/{len(cases)}] {case.name:<20}{seconds:5.0f}s  {note}", flush=True)
 
     print(report(results))
     print(f"\nSaved: {path}")

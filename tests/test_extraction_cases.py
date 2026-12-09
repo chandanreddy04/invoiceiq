@@ -6,8 +6,12 @@ notice the mistakes it is there to count. No AI is called here.
 
 from decimal import Decimal
 
-from app.services import extraction_service
-from scripts import extraction_cases
+import httpx
+import pytest
+
+from app.services import extraction_service, llm_extraction_service
+from app.services.llm_client import LLMUnavailableError
+from scripts import evaluate_extraction, extraction_cases
 from scripts.evaluate_extraction import score
 
 CASES = extraction_cases.all_cases()
@@ -80,3 +84,42 @@ def test_tax_read_as_zero_is_caught():
     result = score(case, read)
 
     assert not result["tax"] and not result["money"] and result["lines"]
+
+
+# ---------------------------------------------------- a busy or refusing service is not a wrong reading
+def _service(monkeypatch, *outcomes):
+    """The reader gives these in turn: an HTTP status (raised the way the app raises it) or an answer."""
+    monkeypatch.setattr(evaluate_extraction.time, "sleep", lambda seconds: None)
+    turns = iter(outcomes)
+
+    def extract(text):
+        outcome = next(turns)
+        if isinstance(outcome, dict):
+            return llm_extraction_service.LLMExtractedInvoice.model_validate(outcome)
+        if outcome == "gibberish":
+            raise LLMUnavailableError("bad json") from ValueError("bad json")
+        request = httpx.Request("POST", "https://example.test")
+        response = httpx.Response(outcome, request=request, headers={"retry-after": "1"})
+        raise LLMUnavailableError("http") from httpx.HTTPStatusError("x", request=request, response=response)
+
+    monkeypatch.setattr(llm_extraction_service, "extract_invoice_with_llm", extract)
+
+
+def test_a_rate_limit_is_waited_out(monkeypatch):
+    _service(monkeypatch, 429, 503, _perfect(CASES[0]))
+    read, why, _ = evaluate_extraction.read_invoice(CASES[0])
+    assert why is None and all(score(CASES[0], read).values())
+
+
+@pytest.mark.parametrize("outcome", [401, 403])
+def test_a_refused_key_stops_the_run_instead_of_scoring_zero(monkeypatch, outcome):
+    _service(monkeypatch, outcome)
+    with pytest.raises(evaluate_extraction.ServiceProblem):
+        evaluate_extraction.read_invoice(CASES[0])
+
+
+@pytest.mark.parametrize("outcome, why", [(400, "service error 400"), ("gibberish", "reply was not usable")])
+def test_an_answer_the_app_could_not_use_is_counted_and_named(monkeypatch, outcome, why):
+    _service(monkeypatch, outcome)
+    read, reason, _ = evaluate_extraction.read_invoice(CASES[0])
+    assert read is None and reason == why
