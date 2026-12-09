@@ -5,14 +5,21 @@ conform to it - no fragile "please respond with JSON" prompting and
 hoping, no free-text parsing of the reply.
 """
 
-from decimal import Decimal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _blank_means_default(cls, value, info):
+    """A model told to "leave it null" does so for number fields too. One
+    null used to fail validation and throw the whole reading away."""
+    return cls.model_fields[info.field_name].get_default(call_default_factory=True) if value is None else value
 
 
 class LLMExtractedItem(BaseModel):
     description: str
     quantity: float = 1
     unit_price: float = 0
+
+    _blanks = field_validator("quantity", "unit_price", mode="before")(_blank_means_default)
 
 
 class LLMExtractedInvoice(BaseModel):
@@ -26,3 +33,12 @@ class LLMExtractedInvoice(BaseModel):
     tax: float = 0
     discount: float = 0
     line_items: list[LLMExtractedItem] = Field(default_factory=list)
+
+    _blanks = field_validator("currency", "tax", "discount", "line_items", mode="before")(_blank_means_default)
+
+    @field_validator("discount")
+    @classmethod
+    def _discount_is_an_amount(cls, value: float) -> float:
+        """Invoices print "Discount: -106.21" and the model copies the minus
+        sign. The app subtracts discounts, so that would ADD it to the bill."""
+        return abs(value)
