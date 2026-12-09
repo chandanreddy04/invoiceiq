@@ -284,7 +284,7 @@ Real numbers from `python scripts/evaluate_agents.py`, run against the actual lo
 | Fraud/Risk Agent | classification accuracy | 86% (6/7 hand-labeled cases) |
 | Financial Analysis Agent | exact-match rate (intent parsing) | 100% (up from 50% - see Resolved finding below) |
 | Financial Analysis Agent | field-level accuracy | 100% (up from 44%) |
-| Extraction Agent | exact-match rate | 100% (3/3 synthetic invoices) |
+| Extraction Agent | amounts add up to the invoice (40 text PDFs) | 50% (20/40); 0 of 8 scanned images - see [docs/EXTRACTION_EVALUATION.md](docs/EXTRACTION_EVALUATION.md). The earlier "100%" came from 3 simple invoices |
 
 **Original finding:** the local 3.8B model reliably parsed single-constraint natural-language questions ("What do I owe?", "Show overdue invoices") but was unreliable on compound, multi-field questions ("unpaid invoices over $500") — it correctly identified these weren't summary requests but frequently dropped the specific filter values. Reported as a measured limitation at the time, not hidden. Full methodology and a fuller academic write-up: [`PROJECT_REPORT.md`](PROJECT_REPORT.md).
 
