@@ -168,3 +168,43 @@ def test_invoices_list_search_box_filters_live(live_server, page):
 
     page.goto(f"{live_server}/web/invoices?q=no-such-vendor-xyz")
     assert "E2E-BROWSER-1" not in page.content()
+
+
+def test_the_amounts_warning_updates_as_the_person_corrects_the_form(live_server, page, tmp_path):
+    """With no AI, only the header and total are read from the PDF: the form
+    opens with a warning, which has to clear once the lines are typed in."""
+    from scripts import extraction_cases
+
+    case = next(c for c in extraction_cases.all_cases() if c.name == "plain-1")
+    pdf = tmp_path / "invoice.pdf"
+    pdf.write_bytes(extraction_cases.render(case))
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    _login(page, live_server)
+    page.goto(f"{live_server}/web/invoices/new")
+    page.set_input_files('input[name="file"]', str(pdf))
+    page.click('button:has-text("Extract invoice")')
+    page.wait_for_load_state("load")
+
+    boxes = page.locator(".total-check")
+    assert boxes.count() == 2
+    for i in range(2):
+        assert f"total is {case.total}" in boxes.nth(i).inner_text()
+        assert "add up to 0.00" in boxes.nth(i).inner_text()
+
+    for i, (description, qty, price) in enumerate(case.lines):
+        page.fill(f'input[name="item_description_{i}"]', description)
+        page.fill(f'input[name="item_quantity_{i}"]', str(qty))
+        page.fill(f'input[name="item_unit_price_{i}"]', str(price))
+    page.fill('input[name="tax"]', str(case.tax))
+    for i in range(2):
+        assert "add up to the total printed" in boxes.nth(i).inner_text()
+        assert "success" in boxes.nth(i).get_attribute("class")
+
+    page.fill('input[name="discount"]', "1")
+    for i in range(2):
+        assert "difference of 1.00" in boxes.nth(i).inner_text()
+        assert "error" in boxes.nth(i).get_attribute("class")
+    if shots := os.getenv("E2E_SCREENSHOTS"):
+        page.screenshot(path=str(Path(shots) / "amounts-warning.png"), full_page=True)
+    assert errors == []

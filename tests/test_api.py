@@ -1992,7 +1992,7 @@ def _upload_with_stubbed_extraction(client, monkeypatch, content=b"%PDF-1.4 uplo
 
     class Extracted:
         vendor_name = "Upload Vendor"; vendor_address = None; vendor_tax_id = None; invoice_number = "UP-1"
-        invoice_date = "2026-01-01"; due_date = "2026-01-31"; currency = "USD"; tax = 0; discount = 0; line_items = []
+        invoice_date = "2026-01-01"; due_date = "2026-01-31"; currency = "USD"; tax = 0; discount = 0; line_items = []; total = None
     monkeypatch.setattr(llm_extraction_service, "extract_invoice_with_llm", lambda text: Extracted())
     return client.post("/web/invoices/new/upload", files={"file": ("inv.pdf", content, "application/pdf")})
 
