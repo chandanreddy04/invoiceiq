@@ -16,6 +16,9 @@ How demo records are told apart (this is what --remove deletes):
   bank lines          description ends with [demo]
   recurring, credits  name or note ends with [demo]
 Anything you attach to a demo invoice or demo customer afterwards goes with it.
+Sample money is never left on a real invoice: a payment made from a demo bank line
+or demo credit is taken back, and a real bank line matched to a demo invoice goes
+back to unmatched.
 The audit log is never deleted.
 
 No AI is called: dates are set relative to today, risk scores come from the app's
@@ -45,7 +48,7 @@ from app.models.models import (
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services import (
-    audit_service, backup_service, bank_import_service, credit_note_service, document_service, invoice_service,
+    audit_service, backup_service, balance_service, bank_import_service, credit_note_service, document_service, invoice_service,
     on_account_service, recurring_invoice_service,
 )
 from app.services.llm_client import LLMUnavailableError
@@ -202,12 +205,33 @@ def _original_document(db: Session) -> str:
     return document_service.save_document(db, ORG_ID, doc.tobytes(), ".pdf")
 
 
+def _safe_bank_lines(db: Session) -> list[tuple]:
+    """BANK without any line whose amount is exactly what a REAL open invoice
+    still owes: the app would match the two by itself and mark it paid."""
+    real = db.query(Invoice).filter(
+        Invoice.organization_id == ORG_ID, Invoice.payment_status != PaymentStatus.paid,
+        Invoice.invoice_number.notlike(INVOICE_PREFIX + "%"),
+    ).all()
+    owed = balance_service.remaining_balances(db, real)
+    taken = {(inv.direction, owed[inv.id]) for inv in real}
+    safe = []
+    for line in BANK:
+        amount = Decimal(line[2])
+        side = InvoiceDirection.incoming if amount < 0 else InvoiceDirection.outgoing
+        if (side, abs(amount)) in taken:
+            print(f"Left out the sample bank line for {line[2]}: a real invoice owes exactly that.")
+        else:
+            safe.append(line)
+    return safe
+
+
 def load(db: Session) -> None:
     if db.get(Organization, ORG_ID) is None:
         raise SystemExit("This database has no organization yet - start the app against it once first.")
     if demo_invoice_count(db):
         raise SystemExit("Demo data is already there. Run with --remove first if you want a fresh copy.")
 
+    document = None
     original_pipeline, original_explain = orchestrator.run_invoice_pipeline, fraud_risk_agent.explain_risk_with_llm
     orchestrator.run_invoice_pipeline, fraud_risk_agent.explain_risk_with_llm = _risk_check_only, _no_ai
     try:
@@ -273,13 +297,22 @@ def load(db: Session) -> None:
             ))
         db.commit()
 
-        csv = "date,description,amount\n" + "".join(f"{day(-ago)},{text}{TAG},{amount}\n" for ago, text, amount in BANK)
+        bank = _safe_bank_lines(db)
+        csv = "date,description,amount\n" + "".join(f"{day(-ago)},{text}{TAG},{amount}\n" for ago, text, amount in bank)
         bank_import_service.import_bank_csv(db, ORG_ID, csv)
         orchestrator.run_reconciliation_scan(db, ORG_ID)
         orchestrator.run_cash_application_scan(db, ORG_ID)
         orchestrator.run_resolver_scan(db, ORG_ID)
-        audit_service.record(db, "demo_data", 0, "load", WHO, {"invoices": len(invoices), "bank_lines": len(BANK)})
+        audit_service.record(db, "demo_data", 0, "load", WHO, {"invoices": len(invoices), "bank_lines": len(bank)})
         print()
+    except BaseException:
+        # remove() finds the document through its invoice, which may not exist yet
+        db.rollback()
+        _delete(db, StoredDocument, StoredDocument.filename == document)
+        db.query(Invoice).filter(Invoice.source_pdf_filename == document, Invoice.source_pdf_filename.isnot(None)).update(
+            {Invoice.source_pdf_filename: None}, synchronize_session=False)
+        db.commit()
+        raise
     finally:
         orchestrator.run_invoice_pipeline, fraud_risk_agent.explain_risk_with_llm = original_pipeline, original_explain
 
@@ -311,11 +344,23 @@ def remove(db: Session) -> dict[str, int]:
         RecurringInvoice.name.like("%" + TAG), RecurringInvoice.customer_id.in_(customer_ids),
     ))]
 
+    # sample money must not stay on a real invoice
+    sample_payments = or_(
+        Payment.bank_transaction_id.in_(txn_ids),
+        Payment.id.in_([i for (i,) in db.query(CreditApplication.payment_id).filter(CreditApplication.credit_id.in_(credit_ids))]),
+    )
+    sample_payment_ids = [i for (i,) in db.query(Payment.id).filter(sample_payments)]
+    real_invoice_ids = [i for (i,) in db.query(Payment.invoice_id).filter(
+        Payment.id.in_(sample_payment_ids), Payment.invoice_id.notin_(invoice_ids)).distinct()]
+    real_txn_ids = {i for (i,) in db.query(BankTransaction.id).filter(
+        BankTransaction.matched_invoice_id.in_(invoice_ids), BankTransaction.id.notin_(txn_ids))}
+    real_txn_ids |= {i for (i,) in db.query(Payment.bank_transaction_id).filter(
+        Payment.invoice_id.in_(invoice_ids), Payment.bank_transaction_id.isnot(None),
+        Payment.bank_transaction_id.notin_(txn_ids))}
+
     # anything real that merely points at a demo record is unhooked, not deleted
     for column in (BankTransaction.matched_invoice_id, BankTransaction.suggested_invoice_id):
         db.query(BankTransaction).filter(column.in_(invoice_ids)).update({column: None}, synchronize_session=False)
-    db.query(Payment).filter(Payment.bank_transaction_id.in_(txn_ids)).update(
-        {Payment.bank_transaction_id: None}, synchronize_session=False)
 
     counts = {}
     _delete(db, CreditApplication, CreditApplication.credit_id.in_(credit_ids), CreditApplication.invoice_id.in_(invoice_ids))
@@ -331,7 +376,7 @@ def remove(db: Session) -> dict[str, int]:
     _delete(db, FraudFlag, FraudFlag.invoice_id.in_(invoice_ids))
     _delete(db, AgentLog, AgentLog.invoice_id.in_(invoice_ids))
     _delete(db, CreditNote, CreditNote.invoice_id.in_(invoice_ids))
-    counts["payments"] = _delete(db, Payment, Payment.invoice_id.in_(invoice_ids))
+    counts["payments"] = _delete(db, Payment, Payment.invoice_id.in_(invoice_ids), Payment.id.in_(sample_payment_ids))
     counts["bank lines"] = _delete(db, BankTransaction, BankTransaction.id.in_(txn_ids))
     _delete(db, RecurringInvoiceItem, RecurringInvoiceItem.recurring_invoice_id.in_(recurring_ids))
     counts["recurring"] = _delete(db, RecurringInvoice, RecurringInvoice.id.in_(recurring_ids))
@@ -340,8 +385,23 @@ def remove(db: Session) -> dict[str, int]:
     _delete(db, StoredDocument, StoredDocument.filename.in_(documents))
     counts["customers"] = _delete(db, Customer, Customer.id.in_(customer_ids))
     counts["vendors"] = _delete(db, Vendor, Vendor.id.in_(vendor_ids))
+    counts["real invoices put right"] = _put_right(db, real_invoice_ids, real_txn_ids)
     db.commit()
     return counts
+
+
+def _put_right(db: Session, invoice_ids: list[int], txn_ids: set[int]) -> int:
+    """Real records that sample ones had settled: status from the real payments that are left."""
+    db.expire_all()
+    for invoice in db.query(Invoice).filter(Invoice.id.in_(invoice_ids)):
+        if balance_service.remaining_balance(db, invoice) <= 0:
+            continue
+        paid = balance_service.amount_paid(db, invoice.id) > 0
+        invoice.payment_status = PaymentStatus.partially_paid if paid else PaymentStatus.unpaid
+    for txn in db.query(BankTransaction).filter(BankTransaction.id.in_(txn_ids)):
+        if not txn.payments:             # a split that also paid real invoices stays matched
+            txn.status, txn.match_confidence = "unmatched", None
+    return len(invoice_ids)
 
 
 # --------------------------------------------------------------------------- command line
