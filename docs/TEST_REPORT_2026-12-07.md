@@ -1,21 +1,20 @@
 # Test report - changes made 4 to 7 December 2026
 
-Code tested: branch `feature/security-and-ops-hardening` (`2cb880d`), which contains both releases, plus the
-assistant fix described below.
-Live site: `main` (`4004a7c`), i.e. the first release (PR #1) only. PR #2 is not merged.
+Both releases are live: PR #1 (`4004a7c`) and PR #2 (`b88d572`), merged 7 December. The code tested is the
+code now on `main`.
 
 ## Overall
 
 | Layer | Result |
 |---|---|
-| Automated fast suite (local), after the fix | 839 passed, 0 failed, 8 skipped (PostgreSQL tests) |
-| CI on GitHub with real PostgreSQL 16 | passed on `2cb880d` (before the fix) |
-| Browser end-to-end suite | 5 of 5 passed (before the fix) |
-| Live local AI model tests (phi3.5) | 4 of 4 passed (before the fix) |
-| End-to-end walkthrough of each feature in the running app, after the fix | 49 of 49 passed (first run: 48 of 49) |
-| Live site, read-only requests | all as expected |
+| Automated fast suite (local) | 839 passed, 0 failed, 8 skipped (PostgreSQL tests) |
+| CI on GitHub, with real PostgreSQL 16 | 847 passed, 0 failed, 1 skipped |
+| Browser end-to-end suite | 5 of 5 passed |
+| Live local AI model tests (phi3.5) | 4 of 4 passed |
+| End-to-end walkthrough of each feature in the running app | 49 of 49 passed (first run: 48 of 49) |
+| Live site after the merge, without signing in | all as expected |
 
-## The one failure found, now fixed
+## The one failure found, now fixed and live
 
 **AI Assistant, "How much does X still owe after payments?"** The local model read "still owe" as *unpaid only*,
 so part-paid invoices were left out, with no warning. For "Card Client" it listed the 500.00 unpaid invoice and
@@ -23,19 +22,17 @@ omitted one with 20.00 still owed.
 
 **Fix:** when a question uses "owe", "owed", "owing" or "outstanding" and does not itself say "paid" or "unpaid",
 the assistant lists every matching invoice with money left on it, and totals them when one customer or vendor is
-named. 7 regression tests added. Re-checked with the real model for three customers, twice each: all correct
-(Card Client: both invoices, 520.00 USD).
+named. 7 regression tests added. Re-checked with the real local model for three customers, twice each: all
+correct (Card Client: both invoices, 520.00 USD). The live site uses a different model and this has not been
+asked there.
 
 **Limit:** it relies on those words. A differently worded question ("what is left to pay from X?") is still
 read by the model alone.
 
-**The live site does not have this fix** until it is merged to `main`.
-
 ## Details
 
-"Walkthrough" = driven through the running app on demo data (scripts/seed_walkthrough.py). Numbers are
-automated tests in that area, all passing. "Live" = on the live site now. "Local" = only on your computer
-until PR #2 is merged.
+"Walkthrough" = driven through the running app on demo data (scripts/seed_walkthrough.py), not on the live
+site. Numbers are automated tests in that area, all passing. "Live" = deployed on the live site.
 
 ### Reconciliation and the Resolver
 
@@ -84,7 +81,7 @@ until PR #2 is merged.
 | Assistant says when it did not answer | AI Assistant | Walkthrough with AI off; 23 | Pass | Live: /web/assistant |
 | Assistant applies missed filters | AI Assistant | Walkthrough, real model; 23 + 17 | Pass | Live |
 | Assistant lists nothing for vague questions | AI Assistant | Walkthrough, real model | Pass | Live |
-| Assistant: "what does X still owe" | AI Assistant | Walkthrough, real model; 7 | Pass (after fix) | Local: /web/assistant |
+| Assistant: "what does X still owe" | AI Assistant | Walkthrough, real model; 7 | Pass (fixed) | Live: /web/assistant |
 
 ### Access and security
 
@@ -93,13 +90,13 @@ until PR #2 is merged.
 | JSON API needs a login | /invoices, /customers, /vendors | Walkthrough; live request (401) | Pass | Live |
 | Review status is owner-only via API | API | Walkthrough | Pass | Live (automated) |
 | Replace published demo passwords | Render settings | Walkthrough; 13; you signed in | Pass | Live |
-| Failed-login throttling (PR #2) | Login page | Walkthrough; 30 | Pass | Local |
-| Secure session cookie (PR #2) | Browser cookie | Walkthrough | Pass | Local |
-| Forged requests from other sites refused (PR #2) | All forms | Walkthrough; 30 | Pass | Local |
-| Login redirects only within the site (PR #2) | Login | Walkthrough | Pass | Local |
-| Change password; other sessions end (PR #2) | Account | Walkthrough; 16 | Pass | Local: /web/account |
-| Owner manages users (PR #2) | Users | Walkthrough; 16 | Pass | Local: /web/users |
-| API keys (PR #2) | Users page | Walkthrough; 16 | Pass | Local: /web/users |
+| Failed-login throttling (PR #2) | Login page | Walkthrough; 30 | Pass | Live |
+| Secure session cookie (PR #2) | Browser cookie | Walkthrough | Pass | Live |
+| Forged requests from other sites refused (PR #2) | All forms | Walkthrough; 30; live request (403) | Pass | Live |
+| Login redirects only within the site (PR #2) | Login | Walkthrough | Pass | Live |
+| Change password; other sessions end (PR #2) | Account | Walkthrough; 16 | Pass | Live: /web/account |
+| Owner manages users (PR #2) | Users | Walkthrough; 16 | Pass | Live: /web/users |
+| API keys (PR #2) | Users page | Walkthrough; 16 | Pass | Live: /web/users |
 
 ### Operations
 
@@ -108,7 +105,7 @@ until PR #2 is merged.
 | Backup download and restore | Dashboard | Walkthrough; 30 + 8 PostgreSQL in CI | Pass | Live: /web/dashboard |
 | "No recent backup" reminder | Dashboard | Walkthrough | Pass | Live |
 | Command-line backup script | Terminal | Walkthrough; you used it on the live database | Pass | scripts/backup_database.py |
-| Database expiry warning (PR #2) | Dashboard | Walkthrough | Pass | Local (set DATABASE_EXPIRES_ON) |
+| Database expiry warning (PR #2) | Dashboard | Walkthrough | Pass | Live (set DATABASE_EXPIRES_ON) |
 | AI status correct on a fresh server | /health | 4; live /health | Pass | Live: /health |
 | CI stops stuck runs | GitHub Actions | Configuration | In place | GitHub |
 
