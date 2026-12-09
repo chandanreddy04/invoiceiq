@@ -16,10 +16,12 @@ still has the same shape as the others:
                 demo) but log it distinctly so a human could review it
   ACTION     -> writes InvoiceItem.category for each item
   FEEDBACK   -> confirms every item got matched back to a category;
-                anything the model didn't return cleanly falls back to
+                anything the model didn't return cleanly - including a
+                category that isn't on the fixed list - falls back to
                 "Other" rather than being silently skipped
 """
 
+import difflib
 import json
 import logging
 
@@ -42,6 +44,25 @@ CATEGORIES = [
 ]
 
 LOW_CONFIDENCE_THRESHOLD = 0.6
+
+# How close a misspelled category must be to a real one to count as it
+# ("Raw Ingrediens" -> "Raw Ingredients"). Strict on purpose: a genuinely
+# different word should become "Other", not the nearest-sounding category.
+SPELLING_CUTOFF = 0.85
+
+
+def known_category(answer: str) -> str | None:
+    """The category from the fixed list that the model's answer names, or
+    None. The output schema lets the model return any text, and a real model
+    does: phi3.5 answered "Raw Ingrediens" for bread flour (2026-12-09).
+    Saving that would split one category into look-alikes and break every
+    filter and total by category, so only the fixed list is ever saved."""
+    by_key = {c.lower(): c for c in CATEGORIES}
+    key = " ".join(answer.split()).lower()
+    if key in by_key:
+        return by_key[key]
+    close = difflib.get_close_matches(key, list(by_key), n=1, cutoff=SPELLING_CUTOFF)
+    return by_key[close[0]] if close else None
 
 
 def classify_descriptions(descriptions: list[str]) -> ClassificationResult:
@@ -89,8 +110,9 @@ def run_classification(db: Session, invoice: Invoice, only_uncategorized: bool =
 
     for item in items:
         match = by_description.get(item.description.strip().lower())
-        if match:
-            item.category = match.category
+        category = known_category(match.category) if match else None
+        if category:
+            item.category = category
             summary["classified"] += 1
             if match.confidence < LOW_CONFIDENCE_THRESHOLD:
                 summary["low_confidence"] += 1
