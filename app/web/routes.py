@@ -36,7 +36,7 @@ from app.models.models import (
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
-from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service, payment_service, user_service, api_key_service, balance_service
+from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service, payment_service, user_service, api_key_service, balance_service, total_check_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services.validation_service import InvoiceValidationError, OwnerApprovalNeeded
 from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
@@ -626,7 +626,7 @@ async def web_new_invoice_upload(
                 "tax": vision_result.tax,
                 "discount": vision_result.discount,
                 "line_items": [item.model_dump() for item in vision_result.line_items],
-                "total_hint": None,
+                "total": vision_result.total,
             }
         except llm_extraction_service.LLMUnavailableError as e:
             # No naive fallback is possible here, unlike the text path
@@ -652,7 +652,7 @@ async def web_new_invoice_upload(
                 "tax": llm_result.tax,
                 "discount": llm_result.discount,
                 "line_items": [item.model_dump() for item in llm_result.line_items],
-                "total_hint": None,
+                "total": llm_result.total,
             }
         except llm_extraction_service.LLMUnavailableError as e:
             logger.info("Falling back to naive regex extraction: %s", e)
@@ -669,7 +669,7 @@ async def web_new_invoice_upload(
                 "tax": 0,
                 "discount": 0,
                 "line_items": [],
-                "total_hint": naive.total,
+                "total": naive.total,
             }
 
     matched_vendor_id, matched_by = _match_vendor(vendors, extracted.get("vendor_name"), extracted.get("vendor_tax_id"))
@@ -689,7 +689,6 @@ async def web_new_invoice_upload(
         "vendor_name": extracted.get("vendor_name"),
         "vendor_address": extracted.get("vendor_address"),
         "vendor_tax_id": extracted.get("vendor_tax_id"),
-        "total_hint": extracted.get("total_hint"),
         "raw_text": raw_text if extracted["method"] != "llm_vision" else None,
         "matched_vendor_id": matched_vendor_id,
         "matched_by": matched_by,
@@ -702,6 +701,9 @@ async def web_new_invoice_upload(
         {
             "request": request, "invoice": None, "vendors": vendors, "customers": customers,
             "values": values, "line_items": extracted.get("line_items"), "extraction": extraction,
+            "total_check": total_check_service.check(
+                extracted["line_items"], values["tax"], values["discount"], extracted.get("total"),
+            ),
             "form_action": "/web/invoices/new", "current_user": current_user,
             "suggested_invoice_number": invoice_service.suggest_next_invoice_number(db, DEFAULT_ORG_ID),
         },
@@ -745,6 +747,11 @@ async def web_create_invoice(request: Request, db: Session = Depends(get_db), cu
         # (carried forward via hidden fields) - keeps the vendor
         # match/auto-create hint accurate on a retry after a validation
         # error, instead of losing the extraction context entirely.
+        total_check = None
+        if form.get("printed_total") is not None:
+            total_check = total_check_service.check(
+                [item.model_dump() for item in items], form.get("tax"), form.get("discount"), form.get("printed_total"),
+            )
         extraction = None
         if form.get("extracted_vendor_name"):
             extraction = {
@@ -752,7 +759,6 @@ async def web_create_invoice(request: Request, db: Session = Depends(get_db), cu
                 "vendor_name": form.get("extracted_vendor_name"),
                 "vendor_address": form.get("extracted_vendor_address"),
                 "vendor_tax_id": form.get("extracted_vendor_tax_id"),
-                "total_hint": None,
                 "raw_text": None,
                 "matched_vendor_id": vendor_id_for_dropdown,
                 "matched_by": None,
@@ -763,6 +769,7 @@ async def web_create_invoice(request: Request, db: Session = Depends(get_db), cu
             {
                 "request": request, "invoice": None, "vendors": vendors, "customers": customers,
                 "values": values, "line_items": [item.model_dump() for item in items], "extraction": extraction,
+                "total_check": total_check,
                 "form_action": "/web/invoices/new", "error": error, "current_user": current_user,
                 "suggested_invoice_number": invoice_service.suggest_next_invoice_number(db, DEFAULT_ORG_ID),
             },

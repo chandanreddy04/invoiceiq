@@ -58,8 +58,7 @@ function streamRiskExplanation(invoiceId) {
 {% elif extraction.method == "llm_vision" %}
 <p class="confidence">👁️ No text layer found in this document, so it was read directly as an image by {{ extraction.llm_backend_label }} - including line items. Vision extraction is less reliable than text extraction; verify everything below carefully before saving.</p>
 {% elif extraction.method == "regex_fallback" %}
-<p class="confidence">⚠️ LLM was unavailable, fell back to the simple pattern-matcher (header fields only - no line items found automatically; enter them below).
-{% if extraction.total_hint %} Detected total on the document: <strong>{{ extraction.total_hint }}</strong> - use this to check your line items sum correctly.{% endif %}</p>
+<p class="confidence">⚠️ LLM was unavailable, fell back to the simple pattern-matcher (header fields only - no line items found automatically; enter them below).</p>
 {% endif %}
 {% if extraction.raw_text %}
 <details>
@@ -69,7 +68,18 @@ function streamRiskExplanation(invoiceId) {
 {% endif %}
 {% endif %}
 
+{% macro total_check_box() %}
+<div class="flash total-check {{ {'match': 'success', 'mismatch': 'error'}.get(total_check.status, '') }}" data-printed="{{ total_check.printed if total_check.printed is not none else '' }}" aria-live="polite" {% if total_check.status == 'unknown' %}style="background:#fff3cd;color:#856404;"{% endif %}>
+    {% if total_check.status == "match" %}✅ These amounts add up to the total printed on the document: {{ total_check.printed }}.
+    {% elif total_check.status == "mismatch" %}⚠️ <strong>Please check the amounts.</strong> The document says the total is {{ total_check.printed }}, but the amounts on this form add up to {{ total_check.computed }} - a difference of {{ total_check.difference }}.
+    {% else %}⚠️ <strong>Please check the amounts.</strong> No printed total could be read from the document, so there was nothing to check them against. They add up to {{ total_check.computed }}.
+    {% endif %}
+</div>
+{% endmacro %}
+{% if total_check %}{{ total_check_box() }}{% endif %}
+
 <form method="post" action="{{ form_action }}">
+    {% if total_check %}<input type="hidden" name="printed_total" value="{{ total_check.printed if total_check.printed is not none else '' }}">{% endif %}
     {% if extraction %}
     {% if extraction.vendor_name %}<input type="hidden" name="extracted_vendor_name" value="{{ extraction.vendor_name }}">{% endif %}
     {% if extraction.vendor_address %}<input type="hidden" name="extracted_vendor_address" value="{{ extraction.vendor_address }}">{% endif %}
@@ -255,6 +265,43 @@ function streamRiskExplanation(invoiceId) {
     <p class="confidence">Category is set automatically by the Classification Agent (see Agent Activity) and carries over between edits - it isn't a form field here.</p>
     <p class="confidence">A new blank row appears automatically once you start filling the last one - leave the final row blank when you're done. Totals (subtotal/total) are always computed by the server from these rows plus tax/discount - not editable directly.</p>
 
+    {% if total_check %}{{ total_check_box() }}
+    <script>
+        (function () {
+            // Same sum as total_check_service.check(), redone as the person corrects the form.
+            const boxes = document.querySelectorAll(".total-check");
+            const form = boxes[boxes.length - 1].closest("form");
+            const printed = boxes[0].dataset.printed;
+            const number = (name) => Number((form.elements[name] || {}).value) || 0;
+            const cents = (value) => Math.sign(value) * Math.round(Math.abs(value) * 100 + 1e-6);
+            function recheck() {
+                let sum = cents(number("tax")) - cents(number("discount"));
+                for (let i = 0; i < 50; i++) {     // the server reads 50 rows, and only those with a description
+                    const description = form.elements[`item_description_${i}`];
+                    if (description && description.value.trim()) {
+                        sum += cents(number(`item_quantity_${i}`) * number(`item_unit_price_${i}`));
+                    }
+                }
+                const money = (c) => (c / 100).toFixed(2);
+                const gap = printed === "" ? null : Math.abs(cents(Number(printed)) - sum);
+                boxes.forEach((box) => {
+                    box.classList.toggle("success", gap === 0);
+                    box.classList.toggle("error", gap !== null && gap !== 0);
+                    const warning = document.createElement("strong");
+                    warning.textContent = "Please check the amounts.";
+                    if (gap === 0) {
+                        box.textContent = `✅ These amounts add up to the total printed on the document: ${printed}.`;
+                    } else if (gap !== null) {
+                        box.replaceChildren("⚠️ ", warning, ` The document says the total is ${printed}, but the amounts on this form add up to ${money(sum)} - a difference of ${money(gap)}.`);
+                    } else {
+                        box.replaceChildren("⚠️ ", warning, ` No printed total could be read from the document, so there was nothing to check them against. They add up to ${money(sum)}.`);
+                    }
+                });
+            }
+            form.addEventListener("input", recheck);
+        })();
+    </script>
+    {% endif %}
     <button type="submit">{{ "Save changes" if invoice else "Create invoice" }}</button>
 </form>
 

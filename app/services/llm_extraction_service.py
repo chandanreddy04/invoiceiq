@@ -22,6 +22,7 @@ import json
 import logging
 
 from app.schemas.extraction import LLMExtractedInvoice
+from app.services import total_check_service
 from app.services.llm_client import (  # re-exported: every agent imports MODEL_NAME/LLMUnavailableError from this module
     MODEL_NAME, VISION_MODEL_NAME, LLMUnavailableError, chat, chat_with_image,
 )
@@ -42,6 +43,8 @@ SYSTEM_PROMPT = (
     "without a label.\n\n"
     "vendor_address is that same vendor's own mailing address (usually "
     "printed right below its name) - not the buyer's address.\n\n"
+    "total is the invoice's grand total as printed. Copy it; never work it "
+    "out. Leave it null if no total is printed.\n\n"
     "vendor_tax_id is that same vendor's Tax ID, EIN, VAT number, or "
     "business license number, if the document prints one anywhere "
     "(often near the vendor's address, or labeled 'Tax ID', 'EIN', "
@@ -64,7 +67,10 @@ def extract_invoice_with_llm(raw_text: str) -> LLMExtractedInvoice:
 
     try:
         data = json.loads(content)
-        return LLMExtractedInvoice.model_validate(data)
+        result = LLMExtractedInvoice.model_validate(data)
+        if result.total is not None and not total_check_service.is_printed_in(raw_text, total_check_service.to_amount(result.total)):
+            result.total = None      # the model worked it out, so it can't check the model's own reading
+        return result
     except (json.JSONDecodeError, ValueError) as e:
         logger.warning("LLM returned invalid structured output: %s", e)
         raise LLMUnavailableError(f"Model output did not match schema: {e}") from e
@@ -85,6 +91,8 @@ VISION_PROMPT = (
     "without a label.\n\n"
     "vendor_address is that same vendor's own mailing address (usually "
     "printed right below its name) - not the buyer's address.\n\n"
+    "total is the invoice's grand total as printed. Copy it; never work it "
+    "out. Leave it null if no total is printed.\n\n"
     "vendor_tax_id is that same vendor's Tax ID, EIN, VAT number, or "
     "business license number, if the image shows one anywhere. Leave it "
     "null if none is visible."

@@ -55,7 +55,7 @@ elif __name__ == "__main__" and "--live-models" in sys.argv:
 
 import httpx
 
-from app.services import extraction_service, llm_extraction_service
+from app.services import extraction_service, llm_extraction_service, total_check_service
 from app.services.llm_client import MODEL_NAME, VISION_MODEL_NAME, LLMUnavailableError
 from scripts import extraction_cases
 
@@ -137,6 +137,10 @@ def read_invoice(case: extraction_cases.Case) -> tuple[dict | None, str | None, 
     raise ServiceProblem("the service stayed busy")
 
 
+def _total_status(read: dict) -> str:
+    return total_check_service.check(read["line_items"], read["tax"], read["discount"], read.get("total"))["status"]
+
+
 def report(results: dict) -> str:
     out = []
     for scanned, title, model in ((False, "Text PDFs", MODEL_NAME), (True, "Scanned images", VISION_MODEL_NAME)):
@@ -150,6 +154,15 @@ def report(results: dict) -> str:
             out.append(f"  {name:<16}{pct(sum(r['score'][name] for r in rows))}")
         out.append(f"  {'MONEY RIGHT':<16}{pct(sum(r['score']['money'] for r in rows))}")
         out.append(f"  {'everything':<16}{pct(sum(all(r['score'].values()) for r in rows))}")
+        read = [r for r in rows if r["read"] is not None]
+        if any("total" in r["read"] for r in read):
+            checked = [(r, _total_status(r["read"])) for r in read]
+            wrong = [status for r, status in checked if not r["score"]["money"]]
+            right = [status for r, status in checked if r["score"]["money"]]
+            out.append("  the app's total check:")
+            out.append(f"    wrong amounts it warned about   {sum(s != 'match' for s in wrong)} of {len(wrong)}")
+            out.append(f"    right amounts it called wrong   {right.count('mismatch')} of {len(right)}")
+            out.append(f"    right, but no total to check    {right.count('unknown')} of {len(right)}")
         out.append(f"  {'no usable reply':<16}{sum(r['read'] is None for r in rows)}")
         out.append(f"  {'seconds each':<16}{sum(r['seconds'] for r in rows) / n:.0f} on average")
         out.append("  by layout (money right):")

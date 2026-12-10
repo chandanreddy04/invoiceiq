@@ -7,6 +7,8 @@ hoping, no free-text parsing of the reply.
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.services.total_check_service import to_amount
+
 
 def _blank_means_default(cls, value, info):
     """A model told to "leave it null" does so for number fields too. One
@@ -33,8 +35,16 @@ class LLMExtractedInvoice(BaseModel):
     tax: float = 0
     discount: float = 0
     line_items: list[LLMExtractedItem] = Field(default_factory=list)
+    total: float | None = Field(default=None, description="The invoice's grand total (after tax and discount, before any payments), copied exactly as printed - never calculated. Null if the document prints none")
 
     _blanks = field_validator("currency", "tax", "discount", "line_items", mode="before")(_blank_means_default)
+
+    @field_validator("total", mode="before")
+    @classmethod
+    def _unreadable_total_is_no_total(cls, value):
+        """Only used to check the other amounts, so a bad one must never cost the whole reading."""
+        amount = to_amount(value)
+        return float(amount) if amount is not None else None
 
     @field_validator("discount")
     @classmethod
