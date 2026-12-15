@@ -1185,6 +1185,7 @@ _RESOLVER_NOTICES = {
     "writeoff_stale": ("", "Nothing was written off or applied: the invoice no longer owes what it did (it may have been paid, credited or rejected)."),
     "not_open": ("", "That transaction is no longer waiting for review."),
     "payment_needs_owner": ("", "Nothing was recorded: this amount is above the owner-approval limit. Ask the account owner to do it."),
+    "suggestion_stale": ("", "Nothing was recorded: the suggested invoice no longer owes this amount (it may have been paid or credited). The page now shows the current picture."),
     "chosen": ("success", "Applied. The payment was recorded against the invoice you chose."),
     "choice_stale": ("", "Nothing was recorded: that invoice no longer owes this amount (it may have been paid, credited or held for review). The page now shows the current picture."),
     "choice_needs_owner": ("", "Nothing was recorded: this amount is above the owner-approval limit. Ask the account owner to choose."),
@@ -1243,6 +1244,9 @@ def web_reconciliation_confirm(txn_id: int, db: Session = Depends(get_db), curre
             _audit(db, "bank_transaction", txn_id, "confirm_match_refused_needs_owner", current_user.email)
             return RedirectResponse("/web/reconciliation?msg=payment_needs_owner", status_code=303)
         invoice = db.get(Invoice, txn.suggested_invoice_id)
+        if invoice is not None and not reconciliation_agent.still_fits(db, DEFAULT_ORG_ID, txn, invoice):
+            _audit(db, "bank_transaction", txn_id, "confirm_match_refused_stale", current_user.email, {"invoice_id": invoice.id})
+            return RedirectResponse("/web/reconciliation?msg=suggestion_stale", status_code=303)
         if invoice is not None:
             reconciliation_agent.confirm_match(db, invoice, txn)
             db.commit()

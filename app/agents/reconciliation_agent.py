@@ -162,6 +162,14 @@ def choosable_invoices(db: Session, org_id: int, txn: BankTransaction) -> list[I
     return sorted(fits, key=lambda inv: (inv.due_date, inv.invoice_number))
 
 
+def still_fits(db: Session, org_id: int, txn: BankTransaction, invoice: Invoice) -> bool:
+    """Whether the invoice still owes exactly this transaction's amount, on the right side and
+    in the right currency. A suggestion is saved when the page loads; by the time someone
+    confirms it, the invoice may have been paid (for example by another line of the same
+    amount), so it is checked again against the current ledger before anything is recorded."""
+    return any(inv.id == invoice.id for inv in _candidate_invoices(db, org_id, txn))
+
+
 def _record_payment(db: Session, invoice: Invoice, txn: BankTransaction) -> Payment:
     """The one place this agent writes money-movement to the database.
     Reused as-is by cash_application_agent.apply_allocation() for the
