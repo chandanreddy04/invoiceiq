@@ -71,6 +71,8 @@ class Customer(Base):
 
     organization = relationship("Organization", back_populates="customers")
     invoices = relationship("Invoice", back_populates="customer")
+    # Deleting a customer also deletes the replies they sent (Customer Reply Agent).
+    replies = relationship("CustomerReply", back_populates="customer", cascade="all, delete-orphan")
 
 
 class Vendor(Base):
@@ -158,6 +160,8 @@ class Invoice(Base):
     agent_logs = relationship("AgentLog", cascade="all, delete-orphan")
     communications = relationship("Communication", cascade="all, delete-orphan")
     credit_notes = relationship("CreditNote", cascade="all, delete-orphan")
+    # Deleting an invoice also deletes any promises to pay it (Customer Reply Agent).
+    payment_promises = relationship("PaymentPromise", back_populates="invoice", cascade="all, delete-orphan")
 
 
 class InvoiceItem(Base):
@@ -673,3 +677,58 @@ class CreditNote(Base):
     created_at = Column(DateTime, default=utcnow_naive)
 
     invoice = relationship("Invoice", back_populates="credit_notes")
+
+
+# --------------------------------------------------------------------------
+# Customer Reply Agent (see app/agents/customer_reply_agent.py)
+# --------------------------------------------------------------------------
+
+class CustomerReply(Base):
+    """
+    One message a customer sent back to us, for example an answer to a
+    payment reminder. The Customer Reply Agent reads it, decides what it
+    means, and records what it did in ReplyAction rows (below).
+    """
+    __tablename__ = "customer_replies"
+
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=False)
+    reply_text = Column(Text, nullable=False)              # what the customer wrote
+    category = Column(String(30), nullable=False, default="other")   # e.g. "promise_to_pay", "dispute"
+    summary = Column(String(500), nullable=False, default="")        # one line, written by the AI
+    status = Column(String(20), nullable=False, default="needs_person")  # "handled" | "needs_person"
+    draft_communication_id = Column(Integer, nullable=True)  # the draft answer, if one was written
+    created_at = Column(DateTime, default=utcnow_naive)
+
+    customer = relationship("Customer", back_populates="replies")
+    # "cascade" means: when a reply is deleted, its actions are deleted too.
+    actions = relationship("ReplyAction", back_populates="reply", cascade="all, delete-orphan")
+
+
+class ReplyAction(Base):
+    """One tool the agent used for a reply, and what happened."""
+    __tablename__ = "reply_actions"
+
+    id = Column(Integer, primary_key=True)
+    reply_id = Column(Integer, ForeignKey("customer_replies.id"), nullable=False)
+    tool = Column(String(30), nullable=False)                   # e.g. "record_promise"
+    invoice_number = Column(String(100), nullable=False, default="")
+    outcome = Column(String(20), nullable=False)                # "done" | "refused" | "info"
+    result = Column(String(500), nullable=False)                # a sentence saying what happened
+
+    reply = relationship("CustomerReply", back_populates="actions")
+
+
+class PaymentPromise(Base):
+    """A customer's promise to pay an invoice by a certain date."""
+    __tablename__ = "payment_promises"
+
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    invoice_id = Column(Integer, ForeignKey("invoices.id"), nullable=False)
+    promised_date = Column(Date, nullable=False)
+    reply_id = Column(Integer, nullable=True)    # the reply the promise came from
+    created_at = Column(DateTime, default=utcnow_naive)
+
+    invoice = relationship("Invoice", back_populates="payment_promises")
