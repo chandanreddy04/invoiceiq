@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}Customer Replies - InvoiceIQ{% endblock %}
+{% block content %}
+<h1>📨 Customer Replies</h1>
+<p class="confidence">
+    Paste a reply a customer sent (for example, an answer to a payment reminder). The Customer Reply Agent reads it,
+    decides what it means, and uses its tools: it can record a promise to pay, note a dispute, or check whether a
+    payment arrived. It never changes an invoice, moves money or sends email &mdash; its draft answer waits on the
+    <a href="/web/approvals">Approvals</a> page for you to send.
+</p>
+
+{% if notice %}<div class="flash" style="background:#fff3cd;color:#856404;">{{ notice }}</div>{% endif %}
+
+<form method="post" action="/web/customer-replies">
+    <label for="customer_id">Customer who sent it</label>
+    <select id="customer_id" name="customer_id" required>
+        <option value="">Choose a customer...</option>
+        {% for c in customers %}
+        <option value="{{ c.id }}">{{ c.name }}{% if c.email %} ({{ c.email }}){% endif %}</option>
+        {% endfor %}
+    </select>
+
+    <label for="reply_text">Their reply</label>
+    <textarea id="reply_text" name="reply_text" rows="6" maxlength="5000" required
+              placeholder="e.g. Hi, we'll pay INV-1041 on Friday. INV-1042 has the wrong quantity though - we only got 8 boxes, not 10."></textarea>
+
+    <button type="submit">🤖 Let the agent read it</button>
+</form>
+
+<h3>Recent replies</h3>
+{% if replies %}
+{% for r in replies %}
+<div class="flash" style="{% if r.status == 'needs_person' %}background:#fff3cd;color:#856404;{% else %}background:#f4f8f4;color:#1a1a1a;{% endif %} margin-bottom:1rem;">
+    <strong>{{ r.customer.name }}</strong>
+    <span class="badge">{{ r.category.replace("_", " ") }}</span>
+    <span class="badge {{ 'paid' if r.status == 'handled' else 'unpaid' }}">{{ "handled" if r.status == "handled" else "needs a person" }}</span>
+    <span class="confidence">{{ r.created_at.strftime("%Y-%m-%d %H:%M") }}</span>
+    <br>{{ r.summary }}
+    <details style="margin-top:0.4rem;">
+        <summary class="confidence">What the customer wrote</summary>
+        <span style="white-space: pre-wrap;">{{ r.reply_text }}</span>
+    </details>
+
+    {% if r.actions %}
+    <table style="margin:0.5rem 0;">
+        <tr><th>Tool the agent used</th><th>Invoice</th><th>Result</th></tr>
+        {% for a in r.actions %}
+        <tr>
+            <td>{{ a.tool.replace("_", " ") }}</td>
+            <td>{{ a.invoice_number or "-" }}</td>
+            <td>{% if a.outcome == "refused" %}❌ {% elif a.outcome == "done" %}✅ {% else %}ℹ️ {% endif %}{{ a.result }}</td>
+        </tr>
+        {% endfor %}
+    </table>
+    {% else %}
+    <p class="confidence">The agent used no tools for this reply.</p>
+    {% endif %}
+
+    {% if r.draft_communication_id %}
+    <a href="/web/approvals">✉️ Review the draft answer</a>
+    {% else %}
+    <span class="confidence">No draft answer (the customer has no email address or no invoice to file it under).</span>
+    {% endif %}
+
+    {% if r.status == "needs_person" %}
+    <form method="post" action="/web/customer-replies/{{ r.id }}/handled" class="inline">
+        <button type="submit" style="font-size:0.85em;margin-top:0.5rem;">✔ Mark as handled</button>
+    </form>
+    {% endif %}
+</div>
+{% endfor %}
+{% else %}
+<p>No customer replies yet.</p>
+{% endif %}
+{% endblock %}

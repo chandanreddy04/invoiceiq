@@ -32,14 +32,14 @@ from app.database.session import get_db
 from app.models.models import (
     Invoice, Customer, Vendor, InvoiceDirection, PaymentStatus, InvoiceStatus,
     FraudFlag, AgentLog, Communication, ApprovalRequest, User, AuditLog, CreditNote, BankTransaction,
-    SuggestedAllocation, UserRole, OnAccountCredit, ApiKey,
+    SuggestedAllocation, UserRole, OnAccountCredit, ApiKey, CustomerReply, PaymentPromise,
 )
 from app.schemas.invoice import InvoiceCreate, InvoiceItemCreate, InvoiceUpdate
 from app.schemas.party import VendorCreate, CustomerCreate
 from app.services import invoice_service, extraction_service, llm_extraction_service, invoice_pdf_service, email_service, recurring_invoice_service, credit_note_service, bank_import_service, resolver_case_service, document_service, backup_service, on_account_service, payment_service, user_service, api_key_service, balance_service, total_check_service
 from app.schemas.recurring_invoice import RecurringInvoiceCreate
 from app.services.validation_service import InvoiceValidationError, OwnerApprovalNeeded
-from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent
+from app.agents import orchestrator, communication_agent, payment_ap_agent, collections_agent, fraud_risk_agent, reconciliation_agent, cash_application_agent, customer_reply_agent
 from app.tools import invoice_tools
 from app.security.auth import verify_password, create_session_token
 from app.security import accounts, approval_limit
@@ -1105,7 +1105,17 @@ def web_stream_payment_narration(db: Session = Depends(get_db), current_user: Us
 @router.get("/collections", response_class=HTMLResponse)
 def web_collections(request: Request, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
     result = orchestrator.run_collections_scan(db, DEFAULT_ORG_ID)
-    return templates.TemplateResponse("collections.html", {"request": request, "result": result, "current_user": current_user})
+    # Promises to pay that customers made in their replies (Customer Reply Agent):
+    # invoice id -> the latest promised date that hasn't passed yet.
+    promises = {}
+    upcoming = db.query(PaymentPromise).filter(
+        PaymentPromise.organization_id == DEFAULT_ORG_ID, PaymentPromise.promised_date >= date.today(),
+    ).order_by(PaymentPromise.created_at).all()
+    for promise in upcoming:
+        promises[promise.invoice_id] = promise.promised_date
+    return templates.TemplateResponse(
+        "collections.html", {"request": request, "result": result, "promises": promises, "current_user": current_user}
+    )
 
 
 @router.get("/collections/narration/stream")
@@ -1368,6 +1378,68 @@ def web_reconciliation_ignore(txn_id: int, db: Session = Depends(get_db), curren
         db.commit()
         _audit(db, "bank_transaction", txn_id, "ignore", current_user.email)
     return RedirectResponse("/web/reconciliation", status_code=303)
+
+
+# --- Customer replies (Customer Reply Agent) ---------------------------------
+
+REPLY_MESSAGES = {
+    "handled": ("success", "The agent handled this reply. Check its draft answer on the Approvals page."),
+    "needs_person": ("", "The agent did what it could, but a person needs to look at this reply (see below)."),
+    "no_customer": ("error", "Pick the customer who sent the reply."),
+    "no_text": ("error", "Paste the customer's reply first."),
+    "too_long": ("error", "That reply is too long (5,000 characters at most)."),
+}
+MAX_REPLY_LENGTH = 5000
+
+
+@router.get("/customer-replies", response_class=HTMLResponse)
+def web_customer_replies(request: Request, msg: str = "", db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+    customers = db.query(Customer).filter(Customer.organization_id == DEFAULT_ORG_ID).order_by(Customer.name).all()
+    replies = (
+        db.query(CustomerReply)
+        .filter(CustomerReply.organization_id == DEFAULT_ORG_ID)
+        .order_by(CustomerReply.created_at.desc(), CustomerReply.id.desc())
+        .limit(50)
+        .all()
+    )
+    kind, text = REPLY_MESSAGES.get(msg, ("", ""))
+    return templates.TemplateResponse("customer_replies.html", {
+        "request": request, "customers": customers, "replies": replies, "current_user": current_user,
+        "error": text if kind == "error" else None, "success": text if kind == "success" else None,
+        "notice": text if kind == "" else None,
+    })
+
+
+@router.post("/customer-replies")
+def web_customer_reply_submit(
+    customer_id: int = Form(0), reply_text: str = Form(""),
+    db: Session = Depends(get_db), current_user: User = Depends(require_login),
+):
+    """A person pastes a reply a customer sent; the Customer Reply Agent reads it and acts on it."""
+    customer = db.query(Customer).filter(Customer.id == customer_id, Customer.organization_id == DEFAULT_ORG_ID).first()
+    reply_text = reply_text.strip()
+    if customer is None:
+        return RedirectResponse("/web/customer-replies?msg=no_customer", status_code=303)
+    if reply_text == "":
+        return RedirectResponse("/web/customer-replies?msg=no_text", status_code=303)
+    if len(reply_text) > MAX_REPLY_LENGTH:
+        return RedirectResponse("/web/customer-replies?msg=too_long", status_code=303)
+
+    reply = customer_reply_agent.handle_reply(db, DEFAULT_ORG_ID, customer, reply_text)
+    _audit(db, "customer_reply", reply.id, "customer_reply_read", current_user.email,
+           {"customer_id": customer.id, "category": reply.category, "status": reply.status})
+    return RedirectResponse(f"/web/customer-replies?msg={reply.status}", status_code=303)
+
+
+@router.post("/customer-replies/{reply_id}/handled")
+def web_customer_reply_handled(reply_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_login)):
+    """A person has dealt with a reply the agent couldn't finish."""
+    reply = db.query(CustomerReply).filter(CustomerReply.id == reply_id, CustomerReply.organization_id == DEFAULT_ORG_ID).first()
+    if reply is not None and reply.status == "needs_person":
+        reply.status = "handled"
+        db.commit()
+        _audit(db, "customer_reply", reply.id, "customer_reply_marked_handled", current_user.email)
+    return RedirectResponse("/web/customer-replies", status_code=303)
 
 
 @router.get("/communications", response_class=HTMLResponse)
